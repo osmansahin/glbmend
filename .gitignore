@@ -1,0 +1,6 @@
+cikti/
+build/
+__pycache__/
+# local helper scripts that point at private test data
+araclar/*.sh
+DURUM.md
