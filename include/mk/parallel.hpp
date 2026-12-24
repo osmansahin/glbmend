@@ -2,6 +2,8 @@
 #pragma once
 #include <atomic>
 #include <cstddef>
+#include <exception>
+#include <mutex>
 #include <thread>
 #include <vector>
 
@@ -12,7 +14,8 @@ void setThreadCount(int n);
 // True while the calling thread is already a worker; nested loops then run serially.
 bool& insideParallel();
 
-// Calls f(begin, end, workerIndex) on chunks of at most `grain` items.
+// Calls f(begin, end, workerIndex) on chunks of at most `grain` items. The first exception
+// stops the loop and is rethrown on the calling thread once every worker has finished.
 template <class F> void parallelFor(size_t n, size_t grain, F&& f) {
     if (n == 0) return;
     if (grain == 0) grain = 1;
@@ -23,21 +26,34 @@ template <class F> void parallelFor(size_t n, size_t grain, F&& f) {
         return;
     }
     std::atomic<size_t> next{0};
+    std::exception_ptr error;
+    std::mutex errorLock;
     auto run = [&](int id) {
         insideParallel() = true;
-        for (;;) {
-            size_t c = next.fetch_add(1);
-            if (c >= chunks) break;
-            size_t b = c * grain, e = b + grain < n ? b + grain : n;
-            f(b, e, id);
+        try {
+            for (;;) {
+                size_t c = next.fetch_add(1);
+                if (c >= chunks) break;
+                size_t b = c * grain, e = b + grain < n ? b + grain : n;
+                f(b, e, id);
+            }
+        } catch (...) {
+            next = chunks;
+            std::lock_guard<std::mutex> g(errorLock);
+            if (!error) error = std::current_exception();
         }
         insideParallel() = false;
     };
     std::vector<std::thread> pool;
     pool.reserve(size_t(workers - 1));
-    for (int i = 1; i < workers; i++) pool.emplace_back(run, i);
+    try {
+        for (int i = 1; i < workers; i++) pool.emplace_back(run, i);
+    } catch (...) {
+        // The system has no more threads: the ones that started share the work.
+    }
     run(0);
     for (auto& t : pool) t.join();
+    if (error) std::rethrow_exception(error);
 }
 
 } // namespace mk

@@ -5,6 +5,7 @@
 #include <array>
 #include <cstdio>
 #include <functional>
+#include <stdexcept>
 
 namespace mk {
 
@@ -431,10 +432,25 @@ bool findEdge(const std::vector<uint8_t>& e, const std::vector<V2>& tan, V2 dir,
 
 } // namespace
 
+std::string maskProblem(const Image& im) {
+    size_t in = 0;
+    for (const V4& p : im.px) in += p.w > 0.5f;
+    if (double(in) > 0.99 * double(im.px.size())) return "the picture has no mask: cut the object out so that the alpha channel is transparent around it";
+    if (double(in) < 0.0005 * double(im.px.size())) return "the picture's mask is empty: the alpha channel must be opaque on the object";
+    return "";
+}
+
 FitResult fitCamera(const Mesh& full, const Image& ref, const FitOptions& opt) {
+    std::string problem = maskProblem(ref);
+    if (!problem.empty()) throw std::runtime_error(problem);
     FitResult out;
     Mesh m = decimate(full, 60000);
     computeNormals(m);
+    // The search starts and steps suit an object of about one unit. A power of two keeps the
+    // coordinates exact.
+    V3 size = boundsOf(m).size();
+    const float unit = std::exp2(-std::round(std::log2(std::max({size.x, size.y, size.z, 1e-30f}))));
+    for (V3& p : m.pos) p = p * unit;
     Bounds b = boundsOf(m);
     const double s1 = 256.0 / std::max(ref.w, ref.h), s2 = 512.0 / std::max(ref.w, ref.h);
     RefMaps r1 = referenceMaps(ref, s1), r2 = referenceMaps(ref, s2);
@@ -640,6 +656,9 @@ FitResult fitCamera(const Mesh& full, const Image& ref, const FitOptions& opt) {
         for (V2& v : w.d) v = v * float(up);
         out.warp = w;
     }
+    cam.target = cam.target / double(unit);
+    cam.distance /= unit;
+    cam.scale *= unit;
     out.cam = cam.scaled(double(ref.h) / r2.h);
     out.cam.w = ref.w;
     out.cam.h = ref.h;

@@ -29,11 +29,11 @@ ctest --test-dir build
 glbmend finish raw.glb out/name --ref front.png,270 --lod 150000,2048 --lod 20000,1024
 ```
 
-`--ref file,azimuth[,elevation[,weight]]` may be repeated for side and back views. The picture needs an alpha channel that masks the object. The azimuth is approximate: 270 is the glTF front (+Z), 0 the +X side, 90 the back. If the picture looks down on the object, give the elevation as well and narrow the search, for example `--ref jug.png,270,15 --elevation-tolerance 2`.
+`--ref file,azimuth[,elevation[,weight]]` may be repeated for side and back views. The picture needs an alpha channel that masks the object; a photo with its background is refused. A weight sets the share of a view where several views see the same spot. The azimuth is approximate: 270 is the glTF front (+Z), 0 the +X side, 90 the back. If the picture looks down on the object, give the elevation as well and narrow the search, for example `--ref jug.png,270,15 --elevation-tolerance 2`.
 
 | Command | Purpose |
 |---|---|
-| `finish in.glb prefix` | whole pipeline, writes `prefix-150k.glb` and `prefix-report.json` |
+| `finish in.glb prefix` | whole pipeline, writes `prefix-150k.glb` for every `--lod` and `prefix-report.json`; levels with equal triangle counts are named `prefix-20k-2048.glb` |
 | `repair in.glb out.glb` | only the surface; `--res 512 --hole 0.02 --flake 0.0085` |
 | `align model.glb ref.png` | only the camera; `--overlay file.png` shows the fit |
 | `color clean.glb out.glb` | vertex colours, for inspection |
@@ -41,7 +41,7 @@ glbmend finish raw.glb out/name --ref front.png,270 --lod 150000,2048 --lod 2000
 | `panel model.glb out.png` | contact sheet of several views |
 | `info file.glb` | topology report |
 
-Useful options of `finish`: `--delight 0..1`, `--detail 0..1`, `--roughness`, `--metallic`, `--material r,g,b,roughness,metallic` (applies to the region with the closest colour), `--threads n`.
+Useful options of `finish`: `--delight 0..1`, `--detail 0..1`, `--roughness`, `--metallic`, `--material r,g,b,roughness,metallic` (repeatable; each entry applies to the one material with the closest colour), `--threads n`.
 
 From C or other languages use `mk/capi.h`. `python/` holds a small ctypes package that takes and returns NumPy arrays; see `python/examples/finish_arrays.py`.
 
@@ -50,6 +50,8 @@ From C or other languages use `mk/capi.h`. `python/` holds a small ctypes packag
 - Unseen sides are a plausible guess. Add a back view when it matters.
 - Holes wider than `--hole` that lead into a cavity stay open; a vessel keeps its mouth.
 - Repaired thin parts are at least about two grid cells thick.
+- Small parts that differ between model and picture, such as fingers, can receive a neighbour's colours. Several cameras then fit almost equally well, and a tiny change of the input may pick another one.
+- Draco and meshopt compressed files must be decompressed first.
 - Highlights and deep folds painted into the picture are only partly removed.
 
 Licence: MIT. Third-party code: [THIRD_PARTY.md](THIRD_PARTY.md). Methods and papers: [docs/ALGORITHMS.md](docs/ALGORITHMS.md). [Türkçe özet](README.tr.md).

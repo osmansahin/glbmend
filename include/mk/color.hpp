@@ -12,7 +12,7 @@ struct ReferenceView {
     Image image;             // RGBA, sRGB encoded, alpha is the object mask
     double azimuth = 270;    // approximate
     double elevation = 0;
-    double weight = 1;
+    double weight = 1;       // share against other views that see the same spot; 0 ignores the colours
 };
 
 struct ColorOptions {
@@ -41,6 +41,7 @@ public:
     // Final linear albedo at a surface point given by triangle and barycentrics.
     V3 evaluate(int tri, float u, float v) const;
     int materialCount() const { return materials_; }
+    int detailSize(int material) const { return detail_[size_t(material)].n; } // pixels, 0: no pattern found
     uint8_t regionAt(int tri, float u, float v) const;
     float occlusionAt(int tri, float u, float v) const;
     double seenShare() const { return seen_; }
@@ -56,7 +57,8 @@ private:
         std::vector<uint8_t> lab;  // region per pixel
         std::vector<uint8_t> shade; // 1 where the pixel belongs to a dark, shadowed part
         std::array<float, 10> sh{}; // log shading: 9 harmonics (first unused) and occlusion
-        std::vector<float> weight; // per vertex
+        std::vector<float> weight; // per vertex, 0..1: how well this view shows the vertex
+        float share = 1;           // user weight against the other views
     };
     struct Detail {
         int n = 0;

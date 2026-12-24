@@ -2,6 +2,7 @@
 #include "mk/bake.hpp"
 #include "mk/camera.hpp"
 #include "mk/color.hpp"
+#include "mk/files.hpp"
 #include "mk/glb.hpp"
 #include "mk/parallel.hpp"
 #include "mk/render.hpp"
@@ -17,7 +18,9 @@
 #define WIN32_LEAN_AND_MEAN
 #include <windows.h>
 #include <psapi.h>
+#include <shellapi.h>
 #pragma comment(lib, "psapi.lib")
+#pragma comment(lib, "shell32.lib")
 #endif
 
 using namespace mk;
@@ -32,6 +35,16 @@ static double peakMemoryMb() {
     return 0;
 #endif
 }
+
+#ifdef _WIN32
+static std::string fromWide(const wchar_t* w) {
+    int n = WideCharToMultiByte(CP_UTF8, 0, w, -1, nullptr, 0, nullptr, nullptr);
+    std::string s(size_t(std::max(1, n)), 0);
+    WideCharToMultiByte(CP_UTF8, 0, w, -1, s.data(), n, nullptr, nullptr);
+    s.pop_back();
+    return s;
+}
+#endif
 
 struct Args {
     std::vector<std::string> pos;
@@ -72,6 +85,7 @@ static int cmdInfo(const Args& a) {
 // panel in.glb out.png [--front 270] [--view az,el,u,v,span]... [--shade lit|albedo|clay|normal] [--size 640]
 static int cmdPanel(const Args& a) {
     if (a.pos.size() < 2) throw std::runtime_error("panel needs input.glb output.png");
+    createParentFolder(a.pos[1]);
     Model m = loadGlb(a.pos[0]);
     if (m.mesh.nrm.empty()) computeNormals(m.mesh);
     double f = a.num("front", 270);
@@ -112,11 +126,13 @@ static void printRepair(const RepairReport& r) {
     std::printf("repair: %zu triangles, genus %lld, %s, nonmanifold vertices %zu\n", r.after.triangles, (2 * (long long)r.after.components - r.after.euler) / 2, r.after.explain().c_str(), r.after.nonManifoldVertices);
     std::printf("deviation (%% of longest side): repaired to input mean %.4f p95 %.4f p99 %.4f max %.4f; visible input to repaired mean %.4f p95 %.4f p99 %.4f\n",
                 r.devMean * 100, r.devP95 * 100, r.devP99 * 100, r.devMax * 100, r.covMean * 100, r.covP95 * 100, r.covP99 * 100);
+    if (r.newSurfaceShare > 0.5) std::printf("warning: most of the result does not follow the input surface; check it by eye\n");
     std::printf("repair time %.1f s\n", r.seconds);
 }
 // repair in.glb out.glb [--res 512] [--hole 0.012] [--flake 0.0085] [--polish 0]
 static int cmdRepair(const Args& a) {
     if (a.pos.size() < 2) throw std::runtime_error("repair needs input.glb output.glb");
+    createParentFolder(a.pos[1]);
     Model m = loadGlb(a.pos[0]);
     RepairReport r;
     std::vector<uint8_t> gen;
@@ -167,7 +183,9 @@ static std::vector<ReferenceView> referenceViews(const Args& a) {
         std::string t;
         while (std::getline(ss, t, ',')) p.push_back(t);
         ReferenceView v;
-        v.image = loadImage(p[0]);
+        v.image = loadImage(p.at(0));
+        std::string problem = maskProblem(v.image);
+        if (!problem.empty()) throw std::runtime_error(p[0] + ": " + problem);
         if (p.size() > 1) v.azimuth = std::stod(p[1]);
         if (p.size() > 2) v.elevation = std::stod(p[2]);
         if (p.size() > 3) v.weight = std::stod(p[3]);
@@ -198,7 +216,11 @@ static void printRegions(const SurfaceColor& c) {
 // color clean.glb out.glb --ref image.png,azimuth ... writes vertex colours (debug aid)
 static int cmdColor(const Args& a) {
     if (a.pos.size() < 2) throw std::runtime_error("color needs clean.glb out.glb");
-    Model m = loadGlb(a.pos[0]);
+    createParentFolder(a.pos[1]);
+    Model m;
+    m.mesh = loadGlb(a.pos[0]).mesh;
+    m.mesh.uv.clear();
+    m.mesh.tan.clear();
     if (m.mesh.nrm.empty()) computeNormals(m.mesh);
     SurfaceColor c;
     std::vector<FitResult> fits;
@@ -234,16 +256,55 @@ static BakeOptions bakeOptions(const Args& a) {
     return o;
 }
 
+static std::string jsonString(const std::string& s) {
+    std::string o = "\"";
+    for (char c : s) {
+        if (c == '"' || c == '\\') o += '\\';
+        if (static_cast<unsigned char>(c) < 32) {
+            char b[8];
+            std::snprintf(b, sizeof b, "\\u%04x", c);
+            o += b;
+        } else o += c;
+    }
+    return o + "\"";
+}
+
+struct Lod { size_t triangles; int texture; std::string name; };
+// Names are "150k" or "1500". Levels with equal triangle counts carry the texture size as well.
+static std::vector<Lod> lodList(const Args& a) {
+    auto given = a.all("lod");
+    if (given.empty()) given = {"150000,2048"};
+    std::vector<Lod> r;
+    for (auto& s : given) {
+        auto v = numbers(s);
+        if (v.empty() || v.size() > 2 || !(v[0] >= 4 && v[0] < 1e9) || (v.size() > 1 && !(v[1] >= 16 && v[1] <= 16384))) throw std::runtime_error("--lod needs triangles,texture with a texture size from 16 to 16384");
+        Lod l{size_t(v[0]), v.size() > 1 ? int(v[1]) : 2048, ""};
+        l.name = l.triangles % 1000 ? std::to_string(l.triangles) : std::to_string(l.triangles / 1000) + "k";
+        for (auto& o : r) if (o.triangles == l.triangles && o.texture == l.texture) throw std::runtime_error("--lod " + s + " is given twice");
+        r.push_back(l);
+    }
+    for (Lod& l : r) {
+        int same = 0;
+        for (const Lod& o : r) same += o.triangles == l.triangles;
+        if (same > 1) l.name += "-" + std::to_string(l.texture);
+    }
+    return r;
+}
+
 // finish in.glb outdir/name --ref image,azimuth [--ref ...] [--lod triangles,texture]... : the whole pipeline
 static int cmdFinish(const Args& a) {
     if (a.pos.size() < 2) throw std::runtime_error("finish needs input.glb and an output prefix");
     double t0 = now();
-    Model in = loadGlb(a.pos[0]);
+    // Everything that can be wrong with the arguments shows before the long computation.
+    createParentFolder(a.pos[1]);
+    const BakeOptions baking = bakeOptions(a);
+    std::vector<Lod> lods = lodList(a);
     auto views = referenceViews(a);
+    Model in = loadGlb(a.pos[0]);
     RepairReport rr;
     Mesh clean;
     if (a.has("clean")) { // reuse a mesh written by `repair`
-        clean = loadGlb(a.str("clean")).mesh;
+        clean = weldPositions(loadGlb(a.str("clean")).mesh);
         rr.after = analyzeTopology(clean);
     } else {
         clean = repairMesh(in.mesh, repairOptions(a), &rr);
@@ -256,8 +317,6 @@ static int cmdFinish(const Args& a) {
     color.build(clean, views, colorOptions(a), &fits);
     for (auto& f : fits) printFit(f.report, f.cam);
     printRegions(color);
-    auto lods = a.all("lod");
-    if (lods.empty()) lods = {"150000,2048"};
     std::string js = "{\n  \"input_triangles\": " + std::to_string(in.mesh.triangleCount()) + ",\n  \"repaired_triangles\": " + std::to_string(clean.triangleCount()) +
                      ",\n  \"repaired_watertight\": " + (rr.after.watertight() ? "true" : "false") + ",\n  \"topology\": \"" + rr.after.explain() + "\"";
     char buf[512];
@@ -271,41 +330,50 @@ static int cmdFinish(const Args& a) {
     }
     js += "\n  ],\n  \"outputs\": [";
     bool first = true;
-    for (auto& l : lods) {
-        auto v = numbers(l);
-        BakeOptions bo = bakeOptions(a);
-        bo.triangles = size_t(v.at(0));
-        bo.texture = v.size() > 1 ? int(v[1]) : 2048;
+    int failed = 0;
+    for (const Lod& l : lods) {
+        BakeOptions bo = baking;
+        bo.triangles = l.triangles;
+        bo.texture = l.texture;
         BakeReport br;
-        Model m = bakeModel(clean, &color, bo, &br);
-        std::string path = a.pos[1] + "-" + std::to_string(bo.triangles / 1000) + "k.glb";
-        saveGlb(path, m);
+        std::string path = a.pos[1] + "-" + l.name + ".glb", file = jsonString(fromPath(toPath(path).filename()));
+        try {
+            Model m = bakeModel(clean, &color, bo, &br);
+            saveGlb(path, m);
+        } catch (const std::exception& e) { // the other levels are still worth having
+            std::fprintf(stderr, "error: %s: %s\n", path.c_str(), e.what());
+            js += std::string(first ? "" : ",") + "\n    {\"file\": " + file + ", \"error\": " + jsonString(e.what()) + "}";
+            first = false;
+            failed++;
+            continue;
+        }
         std::printf("bake: %s, %zu triangles, %zu vertices, %zu charts, atlas use %.0f %%, %s, simplification error mean %.4f %% p99 %.4f %% max %.4f %%, %.1f s\n", path.c_str(), br.triangles, br.vertices, br.charts, br.utilization * 100, br.topology.explain().c_str(), br.devMean * 100, br.devP99 * 100, br.devMax * 100, br.seconds);
-        auto parts = split(path, '/');
-        std::snprintf(buf, sizeof buf, "%s\n    {\"file\": \"%s\", \"triangles\": %zu, \"texture\": %d, \"watertight\": %s, \"error_p99_percent\": %.4f}", first ? "" : ",", parts.back().c_str(), br.triangles, bo.texture, br.topology.watertight() ? "true" : "false", br.devP99 * 100);
-        js += buf;
+        std::snprintf(buf, sizeof buf, ", \"triangles\": %zu, \"texture\": %d, \"watertight\": %s, \"error_p99_percent\": %.4f}", br.triangles, bo.texture, br.topology.watertight() ? "true" : "false", br.devP99 * 100);
+        js += std::string(first ? "" : ",") + "\n    {\"file\": " + file + buf;
         first = false;
     }
     std::snprintf(buf, sizeof buf, "\n  ],\n  \"seconds\": %.1f,\n  \"peak_memory_mb\": %.0f\n}\n", now() - t0, peakMemoryMb());
     js += buf;
-    if (FILE* f = std::fopen((a.pos[1] + "-report.json").c_str(), "wb")) {
-        std::fwrite(js.data(), 1, js.size(), f);
-        std::fclose(f);
-    }
-    return 0;
+    std::string report = a.pos[1] + "-report.json";
+    FILE* f = openFile(report, "wb");
+    if (!f) throw std::runtime_error("cannot write " + report);
+    bool ok = std::fwrite(js.data(), 1, js.size(), f) == js.size();
+    ok = std::fclose(f) == 0 && ok;
+    if (!ok) throw std::runtime_error("short write " + report);
+    return failed ? 1 : 0;
 }
 
 // scene main.glb outdir [--yaw deg] [--add file.glb,x,z,height,yaw]... [--seconds 6] [--still frame]
 static int cmdScene(const Args& a) {
     if (a.pos.size() < 2) throw std::runtime_error("scene needs model.glb and an output folder");
     std::vector<SceneObject> objs(1);
-    objs[0].model = loadGlb(a.pos[0]);
+    objs[0].parts = loadGlbParts(a.pos[0]);
     objs[0].yaw = float(a.num("yaw", 0));
     for (auto& s : a.all("add")) {
         auto p = split(s, ',');
         if (p.size() < 5) throw std::runtime_error("--add needs file,x,z,height,yaw");
         SceneObject o;
-        o.model = loadGlb(p[0]);
+        o.parts = loadGlbParts(p[0]);
         o.position = {std::stof(p[1]), 0, std::stof(p[2])};
         o.height = std::stof(p[3]);
         o.yaw = std::stof(p[4]);
@@ -334,11 +402,25 @@ static int cmdScene(const Args& a) {
 }
 
 int main(int argc, char** argv) {
+    std::vector<std::string> args(argv, argv + argc);
 #ifdef _WIN32
     SetPriorityClass(GetCurrentProcess(), BELOW_NORMAL_PRIORITY_CLASS);
+    // argv is in the ANSI code page; the library takes UTF-8.
+    int wc = 0;
+    if (wchar_t** w = CommandLineToArgvW(GetCommandLineW(), &wc)) {
+        args.clear();
+        for (int i = 0; i < wc; i++) args.push_back(fromWide(w[i]));
+        LocalFree(w);
+        argc = wc;
+    }
+    struct Utf8Console { // messages contain paths
+        UINT old = GetConsoleOutputCP();
+        Utf8Console() { SetConsoleOutputCP(CP_UTF8); }
+        ~Utf8Console() { if (old) SetConsoleOutputCP(old); }
+    } console;
 #endif
     std::map<std::string, std::function<int(const Args&)>> cmds = {{"info", cmdInfo}, {"panel", cmdPanel}, {"repair", cmdRepair}, {"align", cmdAlign}, {"color", cmdColor}, {"finish", cmdFinish}, {"scene", cmdScene}};
-    if (argc < 2 || !cmds.count(argv[1])) {
+    if (argc < 2 || !cmds.count(args[1])) {
         std::printf(MK_PUBLIC_NAME " " MK_VERSION "\nusage: " MK_PUBLIC_NAME " <command> ...\ncommands:");
         for (auto& c : cmds) std::printf(" %s", c.first.c_str());
         std::printf("\n");
@@ -346,16 +428,16 @@ int main(int argc, char** argv) {
     }
     Args a;
     for (int i = 2; i < argc; i++) {
-        std::string s = argv[i];
+        std::string s = args[size_t(i)];
         if (s.rfind("--", 0) == 0) {
-            bool val = i + 1 < argc && std::string(argv[i + 1]).rfind("--", 0) != 0;
-            a.opt.emplace(s.substr(2), val ? argv[++i] : "1");
+            bool val = i + 1 < argc && args[size_t(i) + 1].rfind("--", 0) != 0;
+            a.opt.emplace(s.substr(2), val ? args[size_t(++i)] : "1");
         } else a.pos.push_back(s);
     }
-    setThreadCount(int(a.num("threads", 6)));
     double t0 = now();
     try {
-        int r = cmds[argv[1]](a);
+        setThreadCount(int(a.num("threads", 6)));
+        int r = cmds[args[1]](a);
         std::printf("done in %.1f s, peak memory %.0f MB\n", now() - t0, peakMemoryMb());
         return r;
     } catch (const std::exception& e) {

@@ -1,6 +1,8 @@
+#include "mk/files.hpp"
 #include "mk/image.hpp"
 #include "mk/mesh.hpp"
 #include "mk/parallel.hpp"
+#include <cstring>
 #include <map>
 #include <numeric>
 #include <stdexcept>
@@ -24,6 +26,38 @@ void setThreadCount(int n) { g_threads = std::max(1, n); }
 bool& insideParallel() {
     thread_local bool inside = false;
     return inside;
+}
+
+// ---------------------------------------------------------------- files
+std::filesystem::path toPath(const std::string& s) { return std::filesystem::path(std::u8string(s.begin(), s.end())); }
+std::string fromPath(const std::filesystem::path& p) {
+    std::u8string s = p.generic_u8string();
+    return std::string(s.begin(), s.end());
+}
+std::FILE* openFile(const std::string& path, const char* mode) {
+#ifdef _WIN32
+    std::wstring m(mode, mode + std::strlen(mode));
+    return _wfopen(toPath(path).c_str(), m.c_str());
+#else
+    return std::fopen(path.c_str(), mode);
+#endif
+}
+std::vector<unsigned char> readFile(const std::string& path) {
+    std::error_code ec;
+    auto n = std::filesystem::file_size(toPath(path), ec);
+    std::FILE* f = ec ? nullptr : openFile(path, "rb");
+    if (!f) throw std::runtime_error("cannot open " + path);
+    std::vector<unsigned char> b(static_cast<size_t>(n));
+    size_t got = b.empty() ? 0 : std::fread(b.data(), 1, b.size(), f);
+    std::fclose(f);
+    if (got != b.size()) throw std::runtime_error("cannot read " + path);
+    return b;
+}
+void createParentFolder(const std::string& file) {
+    std::filesystem::path dir = toPath(file).parent_path();
+    std::error_code ec;
+    if (!dir.empty() && !std::filesystem::is_directory(dir, ec)) std::filesystem::create_directories(dir, ec);
+    if (!dir.empty() && !std::filesystem::is_directory(dir)) throw std::runtime_error("cannot create folder " + fromPath(dir));
 }
 
 // ---------------------------------------------------------------- images
@@ -51,15 +85,8 @@ Image decodeImage(const uint8_t* data, size_t size) {
     return im;
 }
 Image loadImage(const std::string& path) {
-    FILE* f = std::fopen(path.c_str(), "rb");
-    if (!f) throw std::runtime_error("cannot open image " + path);
-    std::fseek(f, 0, SEEK_END);
-    long n = std::ftell(f);
-    std::fseek(f, 0, SEEK_SET);
-    std::vector<uint8_t> b(size_t(std::max(0l, n)));
-    size_t got = std::fread(b.data(), 1, b.size(), f);
-    std::fclose(f);
-    return decodeImage(b.data(), got);
+    std::vector<uint8_t> b = readFile(path);
+    return decodeImage(b.data(), b.size());
 }
 static std::vector<uint8_t> toBytes(const Image& im, int comp) {
     std::vector<uint8_t> b(im.px.size() * size_t(comp));
@@ -82,7 +109,7 @@ std::vector<uint8_t> encodePng(const Image& im, bool alpha) {
 }
 void savePng(const std::string& path, const Image& im, bool alpha) {
     auto b = encodePng(im, alpha);
-    FILE* f = std::fopen(path.c_str(), "wb");
+    FILE* f = openFile(path, "wb");
     if (!f) throw std::runtime_error("cannot write " + path);
     size_t n = std::fwrite(b.data(), 1, b.size(), f);
     std::fclose(f);
@@ -133,7 +160,7 @@ Bounds boundsOf(const Mesh& m) {
     return b;
 }
 
-Mesh weldPositions(const Mesh& m) {
+Mesh weldPositions(const Mesh& m, std::vector<uint32_t>* newIndex) {
     struct Key {
         uint32_t a, b, c;
         bool operator==(const Key& o) const { return a == o.a && b == o.b && c == o.c; }
@@ -168,7 +195,25 @@ Mesh weldPositions(const Mesh& m) {
         if (a == b || b == c || a == c) continue;
         o.idx.insert(o.idx.end(), {a, b, c});
     }
+    if (newIndex) *newIndex = std::move(remap);
     return o;
+}
+
+size_t dropNonFinite(Mesh& m) {
+    std::vector<uint8_t> bad(m.pos.size(), 0);
+    bool any = false;
+    for (size_t i = 0; i < m.pos.size(); i++)
+        for (int k = 0; k < 3; k++)
+            if (!(std::fabs(m.pos[i][k]) < 1e18f)) bad[i] = any = true; // squares must stay finite too
+    if (!any) return 0;
+    std::vector<uint32_t> keep;
+    keep.reserve(m.idx.size());
+    for (size_t t = 0; t + 2 < m.idx.size(); t += 3)
+        if (!bad[m.idx[t]] && !bad[m.idx[t + 1]] && !bad[m.idx[t + 2]]) keep.insert(keep.end(), {m.idx[t], m.idx[t + 1], m.idx[t + 2]});
+    size_t dropped = (m.idx.size() - keep.size()) / 3;
+    m.idx = std::move(keep);
+    compact(m);
+    return dropped;
 }
 
 static uint32_t findRoot(std::vector<uint32_t>& p, uint32_t x) {
@@ -237,6 +282,31 @@ Adjacency buildAdjacency(const Mesh& m) {
     }
     a.start[m.pos.size()] = uint32_t(a.nbr.size());
     return a;
+}
+
+Adjacency weldedAdjacency(const Mesh& m) {
+    Mesh p;
+    p.pos = m.pos;
+    p.idx = m.idx;
+    std::vector<uint32_t> id;
+    Mesh w = weldPositions(p, &id);
+    if (w.pos.size() == m.pos.size()) return buildAdjacency(m);
+    Adjacency a = buildAdjacency(w), o;
+    std::vector<uint32_t> start(w.pos.size() + 1, 0), copies(m.pos.size());
+    for (uint32_t i : id) start[i + 1]++;
+    for (size_t i = 1; i < start.size(); i++) start[i] += start[i - 1];
+    std::vector<uint32_t> at(start.begin(), start.end() - 1);
+    for (size_t i = 0; i < id.size(); i++) copies[at[id[i]]++] = uint32_t(i);
+    o.start.resize(m.pos.size() + 1);
+    for (size_t v = 0; v < m.pos.size(); v++) {
+        o.start[v] = uint32_t(o.nbr.size());
+        uint32_t c = id[v];
+        for (uint32_t k = start[c]; k < start[c + 1]; k++) if (copies[k] != v) o.nbr.push_back(copies[k]);
+        for (uint32_t i = a.start[c]; i < a.start[c + 1]; i++)
+            for (uint32_t k = start[a.nbr[i]]; k < start[a.nbr[i] + 1]; k++) o.nbr.push_back(copies[k]);
+    }
+    o.start[m.pos.size()] = uint32_t(o.nbr.size());
+    return o;
 }
 
 void compact(Mesh& m) {

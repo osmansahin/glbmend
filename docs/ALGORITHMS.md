@@ -14,7 +14,7 @@ Decoders of the TRELLIS family leave a thin wall around an empty interior, with 
 2. Open space and enclosed cavities are flooded in the order of falling distance to the surface. Both floods meet at the narrowest point of a hole. A cavity counts as enclosed when a ball of the hole radius cannot leave it. Narrow gaps such as those between fingers contain no such ball and stay open.
 3. The closing patches slide towards the mouth of the hole.
 4. Thin plates that hang on one side only are removed. Thin walls, which are held along their outline, stay.
-5. Ambiguous grid patterns are resolved so that the surface is a manifold; one dual vertex per cell; vertices return to the input surface; new patches are faired with a thin plate energy.
+5. Ambiguous grid patterns are resolved so that the surface is a manifold; one dual vertex per cell; vertices return to the input surface; new patches are faired with a thin plate energy. Input patches that are wound the wrong way round are recognised by the open space behind them and turned first.
 - F. Nooruddin, G. Turk, *Simplification and Repair of Polygonal Models Using Volumetric Techniques*, TVCG 2003.
 - T. Ju, *Robust Repair of Polygonal Models*, SIGGRAPH 2004.
 - F. Meyer, *Topographic Distance and Watershed Lines*, Signal Processing 1994.

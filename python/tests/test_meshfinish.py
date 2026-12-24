@@ -1,4 +1,7 @@
+import json
+import struct
 import sys
+import tempfile
 import unittest
 from pathlib import Path
 
@@ -31,6 +34,30 @@ class Pipeline(unittest.TestCase):
             mf.repair(np.zeros((3, 3)), np.array([[0, 1, 9]]))
         with self.assertRaises(TypeError):
             mf.repair(*sphere(16, 8), nonsense=1)
+        v, f = sphere(16, 8)
+        v[5, 1] = np.nan
+        with self.assertRaisesRegex(ValueError, "finite"):
+            mf.repair(v, f)
+        plane = np.array([[0, 0, 0], [1, 0, 0], [1, 1, 0], [0, 1, 0]]), np.array([[0, 1, 2], [0, 2, 3]])
+        with self.assertRaisesRegex(RuntimeError, "volume"):
+            mf.repair(*plane, resolution=64)
+        opaque = picture()
+        opaque[..., 3] = 255
+        with self.assertRaisesRegex(ValueError, "mask"):
+            mf.align_camera(*sphere(), mf.View(opaque))
+        with self.assertRaises(ValueError):
+            mf.repair(*sphere(16, 8), hole_radius=4)
+
+    def test_save_uses_the_given_name(self):
+        m = mf.finish(*sphere(), [mf.View(picture(), azimuth=270)], already_clean=True, triangles=1000, texture_size=64)
+        with tempfile.TemporaryDirectory() as d:
+            p = Path(d) / "işler" / "çıktı.glb"
+            p.parent.mkdir()
+            m.save(p)
+            self.assertEqual([q.name for q in p.parent.iterdir()], ["çıktı.glb"])
+            data = p.read_bytes()
+            doc = json.loads(data[20:20 + struct.unpack("<I", data[12:16])[0]])
+            self.assertEqual(len(doc["accessors"][0]["min"]), 3)
 
 
 if __name__ == "__main__":

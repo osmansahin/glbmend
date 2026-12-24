@@ -50,6 +50,9 @@ struct FitResult {
     FitReport report;
 };
 
+// Empty when the alpha channel of `ref` masks an object, else what is wrong with it.
+std::string maskProblem(const Image& ref);
+// Works for objects of any size. Throws when the picture has no usable mask.
 FitResult fitCamera(const Mesh& mesh, const Image& ref, const FitOptions& opt);
 // Debug picture: reference with model outlines (green silhouette, cyan inner edges).
 Image fitOverlay(const Mesh& mesh, const Image& ref, const FitResult& fit);

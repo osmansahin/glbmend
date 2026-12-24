@@ -7,6 +7,7 @@
  *  - Arrays passed in are copied. Pointers returned by getters stay valid until the handle is freed.
  *  - Option structs start with `struct_size`; fill them with the *_defaults functions. New fields
  *    are only ever appended, so older callers keep working.
+ *  - Paths are UTF-8 on every system, Windows included.
  *  - Geometry is glTF: right handed, +Y up, counter-clockwise front faces. Vertex colours are linear RGB.
  *  - Azimuth is given in degrees in the Z-up convention of 3D editors: 270 looks at glTF +Z, 0 from +X.
  */
@@ -54,10 +55,10 @@ typedef struct mk_repair_report {
 } mk_repair_report;
 
 typedef struct mk_view {
-    const uint8_t* rgba; /* 8 bit sRGB, straight alpha = object mask, top row first */
+    const uint8_t* rgba; /* 8 bit sRGB, straight alpha = object mask (transparent around the object), top row first */
     int32_t width, height;
     double azimuth, elevation; /* approximate direction in degrees */
-    double weight;             /* 1 = normal */
+    double weight;             /* 1 = normal; share against other views that see the same spot */
 } mk_view;
 
 typedef struct mk_camera {

@@ -1,11 +1,15 @@
 #include "mk/scene.hpp"
 #include "mk/bvh.hpp"
+#include "mk/files.hpp"
 #include "mk/parallel.hpp"
 #include <array>
 #include <chrono>
 #include <cstdio>
 #include <filesystem>
 #include <stdexcept>
+#ifndef _WIN32
+#include <csignal>
+#endif
 
 namespace mk {
 namespace {
@@ -197,24 +201,28 @@ SceneReport renderTurntable(std::vector<SceneObject> objs, const std::string& di
     SceneReport rep;
     auto now = [] { return std::chrono::duration<double>(std::chrono::steady_clock::now().time_since_epoch()).count(); };
     double t0 = now();
-    std::vector<Baked> world(objs.size());
+    std::vector<Baked> world;
     Mesh all;
-    for (size_t k = 0; k < objs.size(); k++) {
-        SceneObject& o = objs[k];
-        Mesh m = o.model.mesh;
-        if (m.nrm.empty()) computeNormals(m);
-        Bounds b = boundsOf(m);
+    for (SceneObject& o : objs) {
+        Bounds b;
+        for (const Model& p : o.parts) for (V3 v : p.mesh.pos) b.add(v);
         float s = o.height / std::max(1e-9f, b.size().y), a = o.yaw * float(kPi / 180), c = std::cos(a), q = std::sin(a);
         auto rot = [&](V3 v) { return V3{c * v.x + q * v.z, v.y, -q * v.x + c * v.z}; };
         V3 base{b.center().x, b.lo.y, b.center().z};
-        for (V3& p : m.pos) p = rot(p - base) * s + o.position;
-        for (V3& n : m.nrm) n = rot(n);
-        for (V4& t : m.tan) t = V4(rot(t.xyz()), t.w);
-        uint32_t off = uint32_t(all.pos.size());
-        all.pos.insert(all.pos.end(), m.pos.begin(), m.pos.end());
-        for (uint32_t i : m.idx) all.idx.push_back(i + off);
-        world[k].mesh = std::move(m);
-        world[k].mat = &o.model.material;
+        for (const Model& part : o.parts) {
+            Mesh m = part.mesh;
+            if (m.nrm.empty()) computeNormals(m);
+            for (V3& p : m.pos) p = rot(p - base) * s + o.position;
+            for (V3& n : m.nrm) n = rot(n);
+            for (V4& t : m.tan) t = V4(rot(t.xyz()), t.w);
+            uint32_t off = uint32_t(all.pos.size());
+            all.pos.insert(all.pos.end(), m.pos.begin(), m.pos.end());
+            for (uint32_t k : m.idx) all.idx.push_back(k + off);
+            Baked w;
+            w.mesh = std::move(m);
+            w.mat = &part.material;
+            world.push_back(std::move(w));
+        }
     }
     Bvh bvh(all);
     // Lighting is static while the camera moves, so it is gathered once per vertex and per ground texel.
@@ -274,15 +282,22 @@ SceneReport renderTurntable(std::vector<SceneObject> objs, const std::string& di
     rep.bakeSeconds = now() - t0;
     std::printf("  lighting gathered in %.1f s\n", rep.bakeSeconds);
 
-    std::filesystem::create_directories(dir);
+    std::filesystem::create_directories(toPath(dir));
+#ifndef _WIN32
+    // A missing ffmpeg closes the pipe; the write must fail instead of ending the program.
+    struct PipeSignal {
+        void (*old)(int) = std::signal(SIGPIPE, SIG_IGN);
+        ~PipeSignal() { std::signal(SIGPIPE, old == SIG_ERR ? SIG_DFL : old); }
+    } pipeSignal;
+#endif
     int frames = std::max(1, int(std::lround(opt.seconds * opt.fps)));
     std::FILE* pipe = nullptr;
     std::string mp4 = dir + ".mp4";
     if (opt.still < 0 && !opt.ffmpeg.empty()) {
         std::string cmd = "\"" + opt.ffmpeg + "\" -y -loglevel error -f rawvideo -pix_fmt rgb24 -s " + std::to_string(opt.w) + "x" + std::to_string(opt.h) + " -r " + std::to_string(opt.fps) +
-                          " -i - -threads 4 -c:v libx264 -preset slow -crf " + std::to_string(opt.crf) + " -pix_fmt yuv420p -movflags +faststart \"" + mp4 + "\"";
+                          " -i - -threads 4 -c:v libx264 -preset slow -crf " + std::to_string(opt.crf) + (opt.w % 2 || opt.h % 2 ? " -vf \"pad=ceil(iw/2)*2:ceil(ih/2)*2\"" : "") + " -pix_fmt yuv420p -movflags +faststart \"" + mp4 + "\"";
 #ifdef _WIN32
-        pipe = _popen(("\"" + cmd + "\"").c_str(), "wb");
+        pipe = _wpopen(toPath("\"" + cmd + "\"").c_str(), L"wb");
 #else
         pipe = popen(cmd.c_str(), "w");
 #endif

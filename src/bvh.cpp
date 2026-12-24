@@ -69,8 +69,9 @@ void Bvh::build(const Mesh& m) {
             constexpr int B = 16;
             struct Bin { V3 lo{1e30f, 1e30f, 1e30f}, hi{-1e30f, -1e30f, -1e30f}; uint32_t n = 0; } bin[B];
             float s = B / ext[ax] * 0.9999f;
+            auto binOf = [&](const Ref& q) { return std::clamp(int((q.c[ax] - cl[ax]) * s), 0, B - 1); };
             for (uint32_t i = j.b; i < j.e; i++) {
-                Bin& q = bin[std::min(B - 1, int((refs[i].c[ax] - cl[ax]) * s))];
+                Bin& q = bin[binOf(refs[i])];
                 q.lo = vmin(q.lo, refs[i].lo); q.hi = vmax(q.hi, refs[i].hi); q.n++;
             }
             auto area = [](V3 a, V3 b) { V3 d = b - a; return d.x * d.y + d.y * d.z + d.z * d.x; };
@@ -89,9 +90,7 @@ void Bvh::build(const Mesh& m) {
                 if (c < best) { best = c; bi = i; }
             }
             if (bi >= 0) {
-                auto it = std::partition(refs.begin() + j.b, refs.begin() + j.e, [&](const Ref& q) {
-                    return std::min(B - 1, int((q.c[ax] - cl[ax]) * s)) <= bi;
-                });
+                auto it = std::partition(refs.begin() + j.b, refs.begin() + j.e, [&](const Ref& q) { return binOf(q) <= bi; });
                 mid = uint32_t(it - refs.begin());
             }
             if (mid == j.b || mid == j.e) mid = j.b + cnt / 2;

@@ -1,19 +1,25 @@
 // Unit and regression tests. No framework: every CHECK prints its location on failure.
-// Usage: mk_tests [--models figure.glb figure.png azimuth  ewer.glb ewer.png azimuth]
+// Usage: mk_tests [--only name | --part i/n | --models figure.glb figure.png azimuth  ewer.glb ewer.png azimuth]
 #include "mk/bake.hpp"
 #include "mk/bvh.hpp"
 #include "mk/camera.hpp"
 #include "mk/color.hpp"
 #include "mk/glb.hpp"
+#include "mk/parallel.hpp"
 #include "mk/raster.hpp"
 #include "mk/render.hpp"
 #include "mk/repair.hpp"
+#include "../src/grid.hpp"
+#include <algorithm>
+#include <clocale>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <filesystem>
 #include <functional>
 #include <map>
 #include <random>
+#include <stdexcept>
 #include <string>
 
 using namespace mk;
@@ -399,6 +405,479 @@ static void testCameraRecovery() {
     NEAR(r.cam.elevation, 5, 2.5);
 }
 
+// ---------------------------------------------------------------- regressions found by review
+template <class F> static std::string errorOf(F f) {
+    try { f(); } catch (const std::exception& e) { return e.what(); }
+    return "";
+}
+static bool has(const std::string& s, const char* part) { return s.find(part) != std::string::npos; }
+
+static void testParallelErrors() {
+    setThreadCount(6);
+    for (size_t bad : {size_t(0), size_t(500), size_t(999)})
+        CHECK(has(errorOf([&] { parallelFor(1000, 1, [&](size_t b, size_t, int) { if (b == bad) throw std::runtime_error("from a worker"); }); }), "from a worker"));
+    CHECK(!insideParallel());
+    std::vector<int> n(1000, 0); // the loop still works afterwards
+    parallelFor(n.size(), 7, [&](size_t b, size_t e, int) { for (size_t i = b; i < e; i++) n[i]++; });
+    CHECK(std::count(n.begin(), n.end(), 1) == 1000);
+}
+
+static void testBrokenInput() {
+    // One vertex that is not a number costs its triangles, nothing else.
+    for (float v : {std::nanf(""), INFINITY}) {
+        Mesh m = sphere(96, 48, 0.5f);
+        m.pos[1000].y = v;
+        Bvh(m).closest({0, 0, 1});
+        RepairReport r;
+        repairMesh(m, quiet(96), &r);
+        CHECK(r.after.watertight());
+        NEAR(r.after.volume, 4.0 / 3 * kPi * 0.125, 0.01);
+    }
+    // Nothing to close: an error, not an empty mesh.
+    Mesh plane;
+    plane.pos = {{0, 0, 0}, {1, 0, 0}, {1, 1, 0}, {0, 1, 0}};
+    plane.idx = {0, 1, 2, 0, 2, 3};
+    CHECK(has(errorOf([&] { repairMesh(plane, quiet(64)); }), "volume"));
+    CHECK(!errorOf([&] { repairMesh(Mesh(), quiet(64)); }).empty());
+    RepairOptions o = quiet(64);
+    o.holeRadius = 3;
+    CHECK(!errorOf([&] { repairMesh(cube(0.5f), o); }).empty());
+}
+
+static void testManyShells() {
+    // 600 equal pieces, each below the crumb limit: they are the model, not dirt.
+    Mesh m;
+    for (int i = 0; i < 600; i++) append(m, sphere(12, 8, 0.03f, {0.1f * float(i % 10), 0.1f * float(i / 10 % 10), 0.1f * float(i / 100)}));
+    RepairReport r;
+    repairMesh(m, quiet(200), &r);
+    CHECK(r.removedComponents == 0);
+    CHECK(r.after.watertight());
+    CHECK(r.after.components == 600);
+    // A trunk with 300 small leaves of slightly different size keeps them as well.
+    Mesh t = sphere(64, 32, 0.25f);
+    for (int i = 0; i < 300; i++) append(t, sphere(8, 6, 0.0112f + 0.00001f * float(i % 7), {0.35f + 0.05f * float(i % 10), 0.05f * float(i / 10 % 10), 0.05f * float(i / 100)}));
+    repairMesh(t, quiet(256), &r);
+    CHECK(r.removedComponents == 0);
+}
+
+static void testGridDistance() {
+    // Distances stay exact beyond 180 voxels, where their squares no longer fit 16 bits.
+    Grid g{420, 410, 3, {0, 0, 0}, 1};
+    const int seeds[][3] = {{5, 7, 0}, {8, 380, 2}, {30, 20, 1}};
+    std::vector<uint8_t> on(g.size(), 0);
+    for (auto& s : seeds) on[g.at(s[0], s[1], s[2])] = 1;
+    for (int cap : {40, 180, 181, 200, 300}) {
+        DistanceField d = distance2(g, cap, [&](size_t i) { return on[i] != 0; });
+        size_t wrong = 0;
+        for (int z = 0; z < g.nz; z++)
+            for (int y = 0; y < g.ny; y++)
+                for (int x = 0; x < g.nx; x++) {
+                    int best = (cap + 1) * (cap + 1);
+                    for (auto& s : seeds) {
+                        int a = x - s[0], b = y - s[1], c = z - s[2];
+                        if (std::abs(a) <= cap && std::abs(b) <= cap) best = std::min(best, a * a + b * b + c * c);
+                    }
+                    wrong += int(d[g.at(x, y, z)]) != best;
+                }
+        CHECK(wrong == 0);
+        if (cap > 180) { // what 16 bits would give
+            auto narrow = distanceField<uint16_t>(g, cap, [&](size_t i) { return on[i] != 0; });
+            size_t bad = 0;
+            for (size_t i = 0; i < g.size(); i++) bad += narrow[i] != d[i];
+            std::printf("  cap %d: %zu of %zu nodes would be wrong with 16 bits\n", cap, bad, g.size());
+        }
+    }
+}
+
+static Mesh bumpy(int nu, int nv, float size) {
+    Mesh m = sphere(nu, nv, 1);
+    for (V3& p : m.pos) p = p * (size * 0.5f * (1 + 0.08f * std::sin(9 * p.x) * std::sin(11 * p.y) * std::sin(10 * p.z)));
+    return m;
+}
+
+static void testReversedInput() {
+    // Clockwise faces, all of them or one patch only, must not cost any detail.
+    Mesh good = bumpy(256, 128, 1), all = good, part = good;
+    for (size_t t = 0; t < all.idx.size(); t += 3) {
+        std::swap(all.idx[t + 1], all.idx[t + 2]);
+        if (part.pos[part.idx[t]].x > 0.2f) std::swap(part.idx[t + 1], part.idx[t + 2]);
+    }
+    RepairReport r;
+    for (const Mesh* m : {&good, &all, &part}) {
+        Mesh o = repairMesh(*m, quiet(160), &r);
+        Bvh b(good);
+        double worst = 0;
+        for (V3 p : o.pos) worst = std::max(worst, double(std::sqrt(b.closest(p).dist2)));
+        std::printf("  new surface %.2f %%, worst distance %.5f\n", r.newSurfaceShare * 100, worst);
+        CHECK(r.after.watertight());
+        CHECK(r.newSurfaceShare < 0.01);
+        CHECK(worst < 0.003);
+        CHECK(r.covP99 > 0 && r.covP99 < 0.004);
+    }
+}
+
+static void testRepeatable() {
+    Mesh m;
+    std::mt19937 g(5);
+    std::uniform_real_distribution<float> u(-0.4f, 0.4f);
+    for (int i = 0; i < 60; i++) append(m, sphere(16, 10, 0.12f, {u(g), u(g), u(g)}));
+    Mesh first = repairMesh(m, quiet(160));
+    for (int k = 0; k < 4; k++) {
+        setThreadCount(k == 3 ? 1 : 6);
+        Mesh o = repairMesh(m, quiet(160));
+        CHECK(o.pos.size() == first.pos.size() && o.idx == first.idx);
+    }
+    setThreadCount(6);
+}
+
+// Front picture of any mesh with a near-orthographic camera that suits its size.
+static ReferenceView frontPicture(const Mesh& m, const std::function<V4(V3)>& paint, double azimuth = 270) {
+    Bounds b = boundsOf(m);
+    double s = std::max({b.size().x, b.size().y, b.size().z});
+    FitCamera cam;
+    cam.azimuth = azimuth; cam.distance = 5 * s; cam.w = cam.h = 400; cam.scale = 280 / s; cam.cx = cam.cy = 200;
+    cam.target = D3(b.center());
+    std::vector<V4> clip;
+    for (V3 p : m.pos) clip.push_back(cam.clipMatrix().mul(p));
+    RasterBuffer rb;
+    rasterize(clip.data(), clip.size(), m.idx.data(), m.triangleCount(), 400, 400, rb);
+    ReferenceView v;
+    v.azimuth = azimuth;
+    v.image = Image(400, 400, {0, 0, 0, 0});
+    for (size_t i = 0; i < rb.tri.size(); i++) if (rb.tri[i] >= 0) v.image.px[i] = paint(interpolate(rb, i, m.pos, m.idx.data()));
+    return v;
+}
+static ColorOptions quietColor() {
+    ColorOptions o;
+    o.verbose = false;
+    o.fit.elastic = false;
+    o.delight = 0;
+    return o;
+}
+static const V4 kRed{0.8f, 0.15f, 0.1f, 1}, kBlue{0.1f, 0.2f, 0.8f, 1}, kGreen{0.1f, 0.6f, 0.2f, 1};
+static V4 twoTone(V3 p) { return p.y > 0 ? kRed : kBlue; }
+static double colourShare(const Mesh& m, const std::vector<V3>& c, float skip) {
+    size_t good = 0, n = 0;
+    for (size_t i = 0; i < c.size(); i++) {
+        if (std::fabs(m.pos[i].y) < skip) continue;
+        n++;
+        good += (c[i].x > c[i].z) == (m.pos[i].y > 0);
+    }
+    return double(good) / double(std::max<size_t>(1, n));
+}
+
+static void testAnySize() {
+    for (float size : {0.01f, 0.05f, 1.f, 10.f, 180.f}) {
+        Mesh m = bumpy(160, 80, size);
+        computeNormals(m);
+        SurfaceColor c;
+        std::vector<FitResult> f;
+        c.build(m, {frontPicture(m, twoTone)}, quietColor(), &f);
+        double share = colourShare(m, c.vertexColors(), 0.06f * size);
+        BakeOptions bo;
+        bo.triangles = 20000;
+        bo.texture = 512;
+        bo.verbose = false;
+        BakeReport br;
+        Model b = bakeModel(m, &c, bo, &br);
+        size_t lost = 0;
+        for (size_t t = 0; t < b.mesh.idx.size(); t += 3) {
+            V2 q[3] = {b.mesh.uv[b.mesh.idx[t]], b.mesh.uv[b.mesh.idx[t + 1]], b.mesh.uv[b.mesh.idx[t + 2]]};
+            lost += std::max({q[0].x, q[0].y, q[1].x, q[1].y, q[2].x, q[2].y}) <= 0;
+        }
+        size_t tangents = 0;
+        for (V4 t : b.mesh.tan) tangents += std::fabs(length(t.xyz()) - 1) < 0.01f;
+        std::printf("  size %6.2f: IoU %.4f, colours %.1f %%, triangles without UV %zu of %zu\n", size, f[0].report.iouCamera, share * 100, lost, b.mesh.triangleCount());
+        CHECK(f[0].report.iouCamera > 0.97);
+        CHECK(share > 0.95);
+        CHECK(lost == 0);
+        CHECK(tangents == b.mesh.tan.size());
+    }
+}
+
+static void testDenseBake() {
+    // Many triangles on a small texture: a coarse result, but a result.
+    Mesh m = repairMesh(bumpy(256, 128, 1), quiet(256));
+    const int cases[][2] = {{150000, 1024}, {150000, 512}, {20000, 256}, {20000, 64}};
+    for (auto& c : cases) {
+        BakeOptions bo;
+        bo.triangles = size_t(c[0]);
+        bo.texture = c[1];
+        bo.verbose = false;
+        BakeReport br;
+        std::string e = errorOf([&] {
+            Model b = bakeModel(m, nullptr, bo, &br);
+            for (V2 q : b.mesh.uv) if (!(q.x >= 0 && q.y >= 0 && q.x <= 1 && q.y <= 1)) throw std::runtime_error("UV outside the texture");
+        });
+        std::printf("  %d triangles, texture %d: %s\n", c[0], c[1], e.empty() ? "ok" : e.c_str());
+        CHECK(e.empty());
+    }
+}
+
+static void testMaterialsAndSamples() {
+    Mesh m = sphere(96, 48, 0.5f);
+    computeNormals(m);
+    SurfaceColor c;
+    c.build(m, {frontPicture(m, twoTone)}, quietColor());
+    BakeOptions bo;
+    bo.triangles = 4000;
+    bo.texture = 256;
+    bo.verbose = false;
+    bo.occlusion = false;
+    bo.materials = {{srgbToLinear(V3{0.75f, 0.2f, 0.1f}), 0.3f, 1.f}}; // the red half only
+    auto at = [&](const Image& im, const Mesh& q, size_t t) {
+        V2 uv = (q.uv[q.idx[t]] + q.uv[q.idx[t + 1]] + q.uv[q.idx[t + 2]]) * (1 / 3.f);
+        return im.at(std::min(im.w - 1, int(uv.x * float(im.w))), std::min(im.h - 1, int(uv.y * float(im.h))));
+    };
+    Model b = bakeModel(m, &c, bo);
+    size_t metalUp = 0, metalDown = 0, up = 0, down = 0;
+    for (size_t t = 0; t < b.mesh.idx.size(); t += 3) {
+        float y = b.mesh.pos[b.mesh.idx[t]].y;
+        if (std::fabs(y) < 0.1f) continue;
+        bool metal = at(b.material.metallicRoughnessTex, b.mesh, t).z > 0.5f;
+        (y > 0 ? up : down)++;
+        if (metal) (y > 0 ? metalUp : metalDown)++;
+    }
+    std::printf("  metal: upper %.1f %%, lower %.1f %%\n", 100.0 * double(metalUp) / double(up), 100.0 * double(metalDown) / double(down));
+    CHECK(double(metalUp) > 0.95 * double(up));
+    CHECK(double(metalDown) < 0.05 * double(down));
+    // More samples per texel must not change the colours.
+    bo.materials.clear();
+    bo.triangles = 1000;
+    bo.texture = 64;
+    Model ref = bakeModel(m, &c, bo);
+    bo.samples = 16;
+    Model s16 = bakeModel(m, &c, bo);
+    double diff = 0;
+    for (size_t t = 0; t < ref.mesh.idx.size(); t += 3) {
+        if (std::fabs(ref.mesh.pos[ref.mesh.idx[t]].y) < 0.1f) continue;
+        V4 p = at(ref.material.baseColorTex, ref.mesh, t), q = at(s16.material.baseColorTex, s16.mesh, t);
+        diff = std::max(diff, double(length(p.xyz() - q.xyz())));
+    }
+    std::printf("  16 samples: largest colour change %.4f\n", diff);
+    CHECK(diff < 0.1);
+    bo.samples = 1000;
+    CHECK(!errorOf([&] { bakeModel(m, &c, bo); }).empty());
+}
+
+static void testSplitAndSeparateParts() {
+    // The same sphere with three own vertices per triangle: hidden colours must match the welded one.
+    Mesh m = sphere(96, 48, 0.5f), flat;
+    for (uint32_t i : m.idx) { flat.idx.push_back(uint32_t(flat.pos.size())); flat.pos.push_back(m.pos[i]); }
+    // A second solid behind the first that no picture shows.
+    Mesh two = m;
+    append(two, sphere(48, 24, 0.2f, {0.02f, 0.22f, -0.75f}));
+    append(two, sphere(48, 24, 0.2f, {-0.02f, -0.22f, -0.75f}));
+    for (Mesh* q : {&m, &flat, &two}) {
+        computeNormals(*q);
+        SurfaceColor c;
+        c.build(*q, {frontPicture(*q, twoTone)}, quietColor());
+        auto v = c.vertexColors();
+        Mesh back;
+        std::vector<V3> bc;
+        for (size_t i = 0; i < v.size(); i++) if (q->pos[i].z < -0.15f) { back.pos.push_back(q->pos[i]); bc.push_back(v[i]); }
+        double s = colourShare(back, bc, 0.08f);
+        std::printf("  hidden side: %.1f %% right\n", s * 100);
+        CHECK(s > 0.95);
+    }
+}
+
+static void testViewWeight() {
+    // A back view with a low weight is still the only view of the back: its colours count fully.
+    Mesh m = sphere(256, 128, 0.5f);
+    computeNormals(m);
+    auto stripes = [](V3 p) { float l = p.y * 12 - std::floor(p.y * 12) < 0.5f ? 1.f : 0.8f; return V4{0.1f * l, 0.6f * l, 0.2f * l, 1}; };
+    ReferenceView front = frontPicture(m, [](V3) { return kRed; }), back = frontPicture(m, stripes, 90);
+    std::vector<V3> c[2];
+    for (int k = 0; k < 2; k++) {
+        back.weight = k ? 0.3 : 1;
+        SurfaceColor s;
+        s.build(m, {front, back}, quietColor());
+        c[k] = s.vertexColors();
+    }
+    double worst = 0;
+    for (size_t i = 0; i < m.pos.size(); i++) if (m.nrm[i].z < -0.7f) worst = std::max(worst, double(length(c[1][i] - c[0][i])));
+    std::printf("  back view, weight 0.3 against 1: largest change %.4f\n", worst);
+    CHECK(worst < 0.01);
+    // With painted light, shading removal must run for the weak view too.
+    ReferenceView lit = frontPicture(m, [](V3 p) { float l = 0.8f + 0.5f * p.y; return V4{0.3f * l, 0.8f * l, 0.35f * l, 1}; }, 90);
+    ColorOptions o = quietColor();
+    o.delight = 1;
+    double spread[2];
+    for (int k = 0; k < 2; k++) {
+        lit.weight = k ? 0.3 : 1;
+        SurfaceColor s;
+        s.build(m, {front, lit}, o);
+        auto v = s.vertexColors();
+        double lo = 1e9, hi = 0;
+        for (size_t i = 0; i < v.size(); i++) if (m.nrm[i].z < -0.75f) { lo = std::min(lo, double(luminance(v[i]))); hi = std::max(hi, double(luminance(v[i]))); }
+        spread[k] = hi / lo;
+    }
+    std::printf("  brightness range left after shading removal: %.2f at weight 1, %.2f at weight 0.3\n", spread[0], spread[1]);
+    CHECK(spread[0] < 1.5); // 1.8 in the picture
+    NEAR(spread[1], spread[0], 0.05 * spread[0]);
+}
+
+static void testMaskNeeded() {
+    Mesh m = sphere(48, 24, 0.5f);
+    computeNormals(m);
+    ReferenceView v = frontPicture(m, twoTone);
+    FitOptions fo;
+    fo.verbose = false;
+    fo.elastic = false;
+    Image opaque = v.image, empty = v.image;
+    for (V4& p : opaque.px) p.w = 1;
+    for (V4& p : empty.px) p.w = 0;
+    CHECK(has(errorOf([&] { fitCamera(m, opaque, fo); }), "mask"));
+    CHECK(has(errorOf([&] { fitCamera(m, empty, fo); }), "mask"));
+    CHECK(errorOf([&] { fitCamera(m, v.image, fo); }).empty());
+}
+
+static void testDetailAlignment() {
+    // The largest square of a material may start at any pixel; the hidden side gets its pattern anyway.
+    Mesh m = repairMesh(cube(0.5f), quiet(96));
+    computeNormals(m);
+    int missing = 0;
+    for (int shift = 0; shift < 4; shift++) {
+        ReferenceView v = frontPicture(m, [](V3) { return V4{0.2f, 0.25f, 0.75f, 1}; });
+        Image& im = v.image;
+        for (int y = 0; y < im.h; y++) // a textured red patch, 17 pixels wide
+            for (int x = 0; x < im.w; x++) {
+                int a = x - 150 - shift, b = y - 170 - shift;
+                if (a >= 0 && b >= 0 && a < 80 && b < 18) { float k = ((a / 2 + b / 2) & 1) ? 1.f : 0.6f; im.at(x, y) = {0.85f * k, 0.15f * k, 0.1f * k, 1}; }
+            }
+        SurfaceColor c;
+        c.build(m, {v}, quietColor());
+        for (auto& r : c.regions()) {
+            if (r.imageShare < 0.01) continue;
+            std::printf("  shift %d: region of %.1f %%, pattern of %d pixels\n", shift, r.imageShare * 100, c.detailSize(r.material));
+            missing += c.detailSize(r.material) == 0;
+        }
+    }
+    CHECK(missing == 0);
+}
+
+// ---------------------------------------------------------------- hand made GLB files
+struct RawGlb {
+    std::string js, extra;
+    std::vector<uint8_t> bin;
+    std::string views, acc, prims;
+    int nv = 0, na = 0;
+    int add(const void* p, size_t bytes, int comp, size_t count, const char* type, const std::string& more = "") {
+        size_t off = bin.size();
+        bin.insert(bin.end(), (const uint8_t*)p, (const uint8_t*)p + bytes);
+        while (bin.size() % 4) bin.push_back(0);
+        views += std::string(nv ? "," : "") + "{\"buffer\":0,\"byteOffset\":" + std::to_string(off) + ",\"byteLength\":" + std::to_string(bytes) + "}";
+        acc += std::string(na ? "," : "") + "{\"bufferView\":" + std::to_string(nv++) + ",\"componentType\":" + std::to_string(comp) + ",\"count\":" + std::to_string(count) + ",\"type\":\"" + type + "\"" + more + "}";
+        return na++;
+    }
+    void prim(const Mesh& m, int material, bool nrm, bool uv) {
+        std::string a = "\"POSITION\":" + std::to_string(add(m.pos.data(), m.pos.size() * 12, 5126, m.pos.size(), "VEC3", ",\"min\":[-9,-9,-9],\"max\":[9,9,9]"));
+        if (nrm) a += ",\"NORMAL\":" + std::to_string(add(m.nrm.data(), m.nrm.size() * 12, 5126, m.nrm.size(), "VEC3"));
+        if (uv) { std::vector<V2> t(m.pos.size(), {0.5f, 0.5f}); a += ",\"TEXCOORD_0\":" + std::to_string(add(t.data(), t.size() * 8, 5126, t.size(), "VEC2")); }
+        int i = add(m.idx.data(), m.idx.size() * 4, 5125, m.idx.size(), "SCALAR");
+        prims += std::string(prims.empty() ? "" : ",") + "{\"attributes\":{" + a + "},\"indices\":" + std::to_string(i) + (material >= 0 ? ",\"material\":" + std::to_string(material) : "") + "}";
+    }
+    std::string write(const char* name) {
+        std::string j = "{\"asset\":{\"version\":\"2.0\"},\"scene\":0,\"scenes\":[{\"nodes\":[0]}],\"nodes\":[{\"mesh\":0}]," + extra + "\"meshes\":[{\"primitives\":[" + prims + "]}],\"accessors\":[" + acc + "],\"bufferViews\":[" + views + "],\"buffers\":[{\"byteLength\":" + std::to_string(bin.size()) + "}]}";
+        while (j.size() % 4) j += ' ';
+        std::string f = tempFile(name);
+        uint32_t h[5] = {0x46546C67u, 2u, uint32_t(28 + j.size() + bin.size()), uint32_t(j.size()), 0x4E4F534Au}, b[2] = {uint32_t(bin.size()), 0x004E4942u};
+        FILE* o = std::fopen(f.c_str(), "wb");
+        std::fwrite(h, 4, 5, o);
+        std::fwrite(j.data(), 1, j.size(), o);
+        std::fwrite(b, 4, 2, o);
+        std::fwrite(bin.data(), 1, bin.size(), o);
+        std::fclose(o);
+        return f;
+    }
+};
+
+static void testForeignGlb() {
+    Mesh a = sphere(24, 12, 0.3f, {-0.5f, 0, 0}), b = sphere(24, 12, 0.3f, {0.5f, 0, 0});
+    computeNormals(a);
+    computeNormals(b);
+    {   // The first part has no normals or UVs, the second has: no zero filled gaps.
+        RawGlb g;
+        g.prim(a, -1, false, false);
+        g.prim(b, -1, true, true);
+        std::string f = g.write("mk_mixed.glb");
+        Model m = loadGlb(f);
+        std::remove(f.c_str());
+        CHECK(m.mesh.pos.size() == a.pos.size() + b.pos.size());
+        size_t zero = 0;
+        for (V3 n : m.mesh.nrm) zero += length(n) < 0.5f;
+        CHECK(zero == 0);
+        CHECK(m.mesh.uv.empty());
+    }
+    {   // Two materials: the red part stays red, the blue part blue.
+        RawGlb g;
+        g.extra = "\"materials\":[{\"pbrMetallicRoughness\":{\"baseColorFactor\":[1,0,0,1]}},{\"pbrMetallicRoughness\":{\"baseColorFactor\":[0,0,1,1]}}],";
+        g.prim(a, 0, true, true);
+        g.prim(b, 1, true, true);
+        std::string f = g.write("mk_two.glb");
+        Model m = loadGlb(f);
+        std::remove(f.c_str());
+        size_t good = 0;
+        for (size_t i = 0; i < m.mesh.pos.size(); i++) {
+            V3 c = m.material.baseColor * (m.mesh.col.empty() ? V3{1, 1, 1} : m.mesh.col[i]);
+            good += m.mesh.pos[i].x < 0 ? c.x > 0.9f && c.z < 0.1f : c.z > 0.9f && c.x < 0.1f;
+        }
+        CHECK(good == m.mesh.pos.size());
+    }
+    {   // Compressed geometry is refused with a clear message.
+        std::string j = "{\"asset\":{\"version\":\"2.0\"},\"extensionsRequired\":[\"KHR_draco_mesh_compression\"],\"extensionsUsed\":[\"KHR_draco_mesh_compression\"],\"scene\":0,\"scenes\":[{\"nodes\":[0]}],\"nodes\":[{\"mesh\":0}],"
+                        "\"meshes\":[{\"primitives\":[{\"attributes\":{\"POSITION\":0},\"indices\":1,\"extensions\":{\"KHR_draco_mesh_compression\":{\"bufferView\":0,\"attributes\":{\"POSITION\":0}}}}]}],"
+                        "\"accessors\":[{\"componentType\":5126,\"count\":30,\"type\":\"VEC3\",\"min\":[0,0,0],\"max\":[1,1,1]},{\"componentType\":5125,\"count\":60,\"type\":\"SCALAR\"}],\"bufferViews\":[{\"buffer\":0,\"byteOffset\":0,\"byteLength\":16}],\"buffers\":[{\"byteLength\":16}]}";
+        while (j.size() % 4) j += ' ';
+        std::string f = tempFile("mk_draco.glb");
+        uint8_t zero[16] = {};
+        uint32_t h[5] = {0x46546C67u, 2u, uint32_t(28 + j.size() + 16), uint32_t(j.size()), 0x4E4F534Au}, b2[2] = {16u, 0x004E4942u};
+        FILE* o = std::fopen(f.c_str(), "wb");
+        std::fwrite(h, 4, 5, o);
+        std::fwrite(j.data(), 1, j.size(), o);
+        std::fwrite(b2, 4, 2, o);
+        std::fwrite(zero, 1, 16, o);
+        std::fclose(o);
+        std::string e = errorOf([&] { loadGlb(f); });
+        std::remove(f.c_str());
+        std::printf("  draco: %s\n", e.c_str());
+        CHECK(has(e, "ompress"));
+    }
+}
+
+static void testLocaleAndPaths() {
+    Model m;
+    m.mesh = sphere(24, 12, 0.5f, {0.25f, 0.125f, -0.3f});
+    computeNormals(m.mesh);
+    m.material.roughness = 0.35f;
+    const char* old = std::setlocale(LC_ALL, nullptr);
+    std::string keep = old ? old : "C";
+    bool comma = std::setlocale(LC_ALL, "tr-TR") || std::setlocale(LC_ALL, "tr_TR.UTF-8") || std::setlocale(LC_ALL, "de_DE.UTF-8");
+    std::string f = tempFile("mk_locale.glb"), e = errorOf([&] {
+        saveGlb(f, m);
+        Model r = loadGlb(f);
+        NEAR(r.material.roughness, 0.35, 1e-6);
+    });
+    std::setlocale(LC_ALL, keep.c_str());
+    CHECK(e.empty());
+    std::string text;
+    if (FILE* i = std::fopen(f.c_str(), "rb")) { char b[4096]; size_t n = std::fread(b, 1, sizeof b, i); text.assign(b, n); std::fclose(i); }
+    std::remove(f.c_str());
+    size_t at = text.find("\"min\":[");
+    CHECK(at != std::string::npos);
+    if (at != std::string::npos) CHECK(std::count(text.begin() + ptrdiff_t(at), text.begin() + ptrdiff_t(text.find(']', at)), ',') == 2);
+    if (!comma) std::printf("  no locale with a decimal comma here, that part was not tested\n");
+    // Paths are UTF-8 on every system.
+    std::string dir = tempFile("mk_\xC4\xB1\xC5\x9Fler"), g = dir + "/\xC3\xA7\xC4\xB1kt\xC4\xB1.glb";
+    std::filesystem::path d(std::u8string(dir.begin(), dir.end())), p(std::u8string(g.begin(), g.end()));
+    std::filesystem::create_directories(d);
+    CHECK(errorOf([&] { saveGlb(g, m); }).empty());
+    CHECK(std::filesystem::exists(p));
+    CHECK(errorOf([&] { CHECK(loadGlb(g).mesh.idx == m.mesh.idx); }).empty());
+    std::filesystem::remove_all(d);
+}
+
 static void testRealModel(const std::string& glb, const std::string& png, double azimuth, double minIou) {
     Model in = loadGlb(glb);
     RepairReport r;
@@ -419,16 +898,24 @@ static void testRealModel(const std::string& glb, const std::string& png, double
 }
 
 int main(int argc, char** argv) {
-    struct T { const char* name; void (*f)(); } tests[] = {{"math", testMath}, {"rasteriser", testRaster}, {"bvh", testBvh}, {"topology and glb", testTopologyAndGlb}, {"repair", testRepair}, {"simplification", testDecimate}, {"camera recovery", testCameraRecovery}, {"colour and baking", testColorAndBake}, {"two views", testTwoViews}};
+    struct T { const char* name; void (*f)(); } tests[] = {{"math", testMath}, {"rasteriser", testRaster}, {"bvh", testBvh}, {"topology and glb", testTopologyAndGlb}, {"repair", testRepair}, {"simplification", testDecimate}, {"camera recovery", testCameraRecovery}, {"colour and baking", testColorAndBake}, {"two views", testTwoViews},
+        {"parallel errors", testParallelErrors}, {"broken input", testBrokenInput}, {"many shells", testManyShells}, {"grid distance", testGridDistance}, {"reversed input", testReversedInput}, {"repeatable", testRepeatable}, {"any size", testAnySize},
+        {"dense bake", testDenseBake}, {"materials, samples", testMaterialsAndSamples}, {"split and separate", testSplitAndSeparateParts}, {"view weight", testViewWeight}, {"mask needed", testMaskNeeded}, {"detail alignment", testDetailAlignment},
+        {"foreign glb", testForeignGlb}, {"locale and paths", testLocaleAndPaths}};
     const char* only = argc > 2 && !std::strcmp(argv[1], "--only") ? argv[2] : nullptr;
+    int part = 0, parts = 1, number = 0;
+    if (argc > 2 && !std::strcmp(argv[1], "--part")) std::sscanf(argv[2], "%d/%d", &part, &parts);
+    const bool models = argc > 1 && !std::strcmp(argv[1], "--models"); // these alone
     for (auto& t : tests) {
+        if (models) break;
+        if (number++ % parts != part % parts) continue;
         if (only && std::strcmp(only, t.name)) continue;
         int before = g_failed;
         try { t.f(); } catch (const std::exception& e) { g_failed++; std::printf("  EXCEPTION %s\n", e.what()); }
         std::printf("%-18s %s\n", t.name, g_failed == before ? "ok" : "FAILED");
         std::fflush(stdout);
     }
-    if (argc > 1 && !std::strcmp(argv[1], "--models"))
+    if (models)
         for (int i = 2; i + 2 < argc; i += 3) {
             int before = g_failed;
             try { testRealModel(argv[i], argv[i + 1], std::stod(argv[i + 2]), 0.95); } catch (const std::exception& e) { g_failed++; std::printf("  EXCEPTION %s\n", e.what()); }

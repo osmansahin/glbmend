@@ -1,22 +1,15 @@
 #include "mk/repair.hpp"
+#include "grid.hpp"
 #include "mk/bvh.hpp"
 #include "mk/parallel.hpp"
 #include <chrono>
 #include <cstdio>
+#include <numeric>
+#include <stdexcept>
 #include <unordered_map>
 
 namespace mk {
 namespace {
-
-struct Grid {
-    int nx, ny, nz;
-    V3 org;
-    float h;
-    size_t size() const { return size_t(nx) * size_t(ny) * size_t(nz); }
-    size_t at(int x, int y, int z) const { return (size_t(z) * size_t(ny) + size_t(y)) * size_t(nx) + size_t(x); }
-    size_t stride(int a) const { return a == 0 ? 1 : a == 1 ? size_t(nx) : size_t(nx) * size_t(ny); }
-    int dim(int a) const { return a == 0 ? nx : a == 1 ? ny : nz; }
-};
 
 using Bytes = std::vector<uint8_t>;
 
@@ -102,67 +95,6 @@ void intersectGrid(const Mesh& m, const Grid& g, Crossings& c) {
             }
         }
     });
-}
-
-// Squared Euclidean distance in voxels to nodes with seed(i) true, capped at (cap+1)^2.
-template <class Seed> std::vector<uint16_t> distance2(const Grid& g, int cap, Seed seed) {
-    const uint16_t far = uint16_t((cap + 1) * (cap + 1));
-    std::vector<uint16_t> d(g.size());
-    const size_t nx = size_t(g.nx), ny = size_t(g.ny), nz = size_t(g.nz);
-    parallelFor(nz, 4, [&](size_t b, size_t e, int) {
-        std::vector<uint16_t> tmp(nx * ny);
-        for (size_t z = b; z < e; z++) {
-            uint16_t* s = &d[z * nx * ny];
-            for (size_t y = 0; y < ny; y++) {
-                uint16_t* r = s + y * nx;
-                int run = cap + 1;
-                for (size_t x = 0; x < nx; x++) {
-                    run = seed(z * nx * ny + y * nx + x) ? 0 : std::min(run + 1, cap + 1);
-                    r[x] = uint16_t(run);
-                }
-                run = cap + 1;
-                for (size_t x = nx; x-- > 0;) {
-                    run = std::min(int(r[x]), std::min(run + 1, cap + 1));
-                    r[x] = uint16_t(run);
-                }
-                for (size_t x = 0; x < nx; x++) r[x] = uint16_t(r[x] * r[x]);
-            }
-            std::copy(s, s + nx * ny, tmp.begin());
-            for (int k = 1; k <= cap; k++) {
-                uint16_t k2 = uint16_t(k * k);
-                for (size_t y = 0; y < ny; y++)
-                    for (int sg = -1; sg <= 1; sg += 2) {
-                        ptrdiff_t yy = ptrdiff_t(y) + sg * k;
-                        if (yy < 0 || yy >= ptrdiff_t(ny)) continue;
-                        uint16_t* o = s + y * nx;
-                        const uint16_t* q = &tmp[size_t(yy) * nx];
-                        for (size_t x = 0; x < nx; x++) o[x] = std::min<uint16_t>(o[x], uint16_t(q[x] + k2));
-                    }
-            }
-        }
-    });
-    parallelFor(ny, 4, [&](size_t b, size_t e, int) {
-        std::vector<uint16_t> tmp(nx * nz);
-        for (size_t y = b; y < e; y++) {
-            for (size_t z = 0; z < nz; z++) std::copy_n(&d[(z * ny + y) * nx], nx, &tmp[z * nx]);
-            for (int k = 1; k <= cap; k++) {
-                uint16_t k2 = uint16_t(k * k);
-                for (size_t z = 0; z < nz; z++)
-                    for (int sg = -1; sg <= 1; sg += 2) {
-                        ptrdiff_t zz = ptrdiff_t(z) + sg * k;
-                        if (zz < 0 || zz >= ptrdiff_t(nz)) continue;
-                        uint16_t* o = &d[(z * ny + y) * nx];
-                        const uint16_t* q = &tmp[size_t(zz) * nx];
-                        for (size_t x = 0; x < nx; x++) o[x] = std::min<uint16_t>(o[x], uint16_t(q[x] + k2));
-                    }
-            }
-            for (size_t z = 0; z < nz; z++) {
-                uint16_t* o = &d[(z * ny + y) * nx];
-                for (size_t x = 0; x < nx; x++) o[x] = std::min(o[x], far);
-            }
-        }
-    });
-    return d;
 }
 
 // Calls f(neighbour, crossed) for the six neighbours of a node.
@@ -256,25 +188,88 @@ size_t makeWellComposed(const Grid& g, Bytes& in) {
                     }
                 }
         });
+        // Every flip influences the next choice, so the order must not depend on the threads.
+        std::vector<size_t> order;
+        for (auto& v : bad) order.insert(order.end(), v.begin(), v.end());
+        std::sort(order.begin(), order.end());
         size_t fixed = 0;
-        for (auto& v : bad)
-            for (size_t n : v) {
-                size_t best = ~size_t(0);
-                int bs = -1;
-                for (int k = 0; k < 8; k++) {
-                    size_t q = n + (k & 1) + (k >> 1 & 1) * sy + (k >> 2 & 1) * sz;
-                    if (in[q]) continue;
-                    int s = 0;
-                    forNeighbors(g, q, [&](size_t o, size_t, int) { s += in[o]; });
-                    if (s > bs) { bs = s; best = q; }
-                }
-                // Recheck cheaply: an earlier flip in this pass may already have fixed the block.
-                if (best != ~size_t(0)) { in[best] = 1; fixed++; }
+        for (size_t n : order) {
+            size_t best = ~size_t(0);
+            int bs = -1;
+            for (int k = 0; k < 8; k++) {
+                size_t q = n + (k & 1) + (k >> 1 & 1) * sy + (k >> 2 & 1) * sz;
+                if (in[q]) continue;
+                int s = 0;
+                forNeighbors(g, q, [&](size_t o, size_t, int) { s += in[o]; });
+                if (s > bs) { bs = s; best = q; }
             }
+            if (best != ~size_t(0)) { in[best] = 1; fixed++; }
+        }
         total += fixed;
         if (!fixed) break;
     }
     return total;
+}
+
+// Input faces may be wound the wrong way round, all of them or some patches. Patches of
+// consistently wound triangles are turned when open space lies right behind most of their area.
+// `bvh` holds the same triangles in any winding.
+void orientOutwards(Mesh& m, const Bvh& bvh, const Grid& g, const Bytes& inside) {
+    const size_t nt = m.triangleCount();
+    std::vector<int8_t> vote(nt, 0); // 1: faces outwards, -1: turned
+    auto at = [&](V3 p) { // 1 inside, 0 outside
+        V3 o = (p - g.org) / g.h;
+        int x = int(o.x + 0.5f), y = int(o.y + 0.5f), z = int(o.z + 0.5f);
+        return x >= 0 && y >= 0 && z >= 0 && x < g.nx && y < g.ny && z < g.nz && inside[g.at(x, y, z)];
+    };
+    auto corner = [&](size_t t, int k) { return m.pos[m.idx[t * 3 + size_t(k)]]; };
+    parallelFor(nt, 4096, [&](size_t b, size_t e, int) {
+        for (size_t t = b; t < e; t++) {
+            V3 p = corner(t, 0), q = corner(t, 1), r = corner(t, 2), c = (p + q + r) / 3.f;
+            V3 n = normalize(cross(q - p, r - p)) * (1.5f * g.h);
+            bool front = at(c + n), back = at(c - n);
+            if (front != back) vote[t] = front ? -1 : 1;
+        }
+    });
+    if (std::find(vote.begin(), vote.end(), int8_t(-1)) == vote.end()) return;
+    // Patches: triangles joined by edges that exactly two of them share in opposite directions.
+    std::vector<std::pair<uint64_t, uint32_t>> edges;
+    edges.reserve(nt * 3);
+    for (size_t t = 0; t < nt; t++)
+        for (size_t k = 0; k < 3; k++) {
+            uint64_t a = m.idx[t * 3 + k], b = m.idx[t * 3 + (k + 1) % 3];
+            edges.push_back({(a < b ? a << 32 | b : b << 32 | a), uint32_t(t * 2 + (a < b))});
+        }
+    std::sort(edges.begin(), edges.end());
+    std::vector<uint32_t> up(nt);
+    std::iota(up.begin(), up.end(), 0u);
+    auto root = [&](uint32_t t) {
+        while (up[t] != t) t = up[t] = up[up[t]];
+        return t;
+    };
+    for (size_t i = 0; i < edges.size();) {
+        size_t j = i;
+        while (j < edges.size() && edges[j].first == edges[i].first) j++;
+        if (j - i == 2 && (edges[i].second & 1) != (edges[i + 1].second & 1)) up[root(edges[i].second / 2)] = root(edges[i + 1].second / 2);
+        i = j;
+    }
+    // The inner side of a thin wall looks turned as well, but another patch lies between it and
+    // the open space: only patches that are themselves next to that space count.
+    parallelFor(nt, 1024, [&](size_t b, size_t e, int) {
+        for (size_t t = b; t < e; t++) {
+            if (vote[t] >= 0) continue;
+            V3 p = corner(t, 0), q = corner(t, 1), r = corner(t, 2), c = (p + q + r) / 3.f;
+            int s = bvh.closest(c - normalize(cross(q - p, r - p)) * (1.5f * g.h)).tri;
+            uint32_t a = uint32_t(t), o = uint32_t(std::max(s, 0));
+            while (up[a] != a) a = up[a]; // read only while the threads run
+            while (up[o] != o) o = up[o];
+            if (s < 0 || a != o) vote[t] = 0;
+        }
+    });
+    std::vector<double> sum(nt, 0);
+    for (size_t t = 0; t < nt; t++)
+        if (vote[t]) sum[root(uint32_t(t))] += double(vote[t]) * length(cross(corner(t, 1) - corner(t, 0), corner(t, 2) - corner(t, 0)));
+    for (size_t t = 0; t < nt; t++) if (sum[root(uint32_t(t))] < 0) std::swap(m.idx[t * 3 + 1], m.idx[t * 3 + 2]);
 }
 
 double seconds() { return std::chrono::duration<double>(std::chrono::steady_clock::now().time_since_epoch()).count(); }
@@ -351,7 +346,12 @@ Mesh repairMesh(const Mesh& input, const RepairOptions& opt, RepairReport* repor
     auto log = [&](const char* what) {
         if (opt.verbose) std::printf("  [%.1f s] %s\n", seconds() - t0, what);
     };
+    auto share = [](double v) { return v >= 0 && v <= 0.5; };
+    if (opt.resolution < 16 || opt.resolution > 4096) throw std::runtime_error("the grid resolution must be between 16 and 4096");
+    if (!share(opt.holeRadius) || !share(opt.patchRadius) || !share(opt.vesselRadius) || !share(opt.flakeThickness)) throw std::runtime_error("hole, patch, vessel and flake sizes are fractions of the longest side between 0 and 0.5");
     Mesh src = weldPositions(input);
+    rep.removedInputTriangles = dropNonFinite(src);
+    if (src.idx.empty()) throw std::runtime_error("the input has no usable triangles");
     rep.before = analyzeTopology(input);
     Bounds bb = boundsOf(src);
     float side = std::max({bb.size().x, bb.size().y, bb.size().z});
@@ -375,7 +375,16 @@ Mesh repairMesh(const Mesh& input, const RepairOptions& opt, RepairReport* repor
         }
         std::vector<uint32_t> keep;
         std::vector<uint8_t> drop(static_cast<size_t>(nc), 0);
-        for (size_t i = 0; i < drop.size(); i++) drop[i] = area[i] < opt.soupComponent * total;
+        if (!(total > 0)) throw std::runtime_error("the input has no surface area");
+        // Crumbs are few. When the small pieces together make up a real part of the surface
+        // (chain mail, leaves) they belong to the model, and the limit goes down.
+        double limit = opt.soupComponent * total;
+        for (int k = 0; k < 40; k++, limit /= 2) {
+            double lost = 0;
+            for (double a : area) if (a < limit) lost += a;
+            if (lost <= 0.05 * total) break;
+        }
+        for (size_t i = 0; i < drop.size(); i++) drop[i] = area[i] < limit;
         for (uint8_t d : drop) rep.removedComponents += d;
         for (size_t t = 0; t < comp.size(); t++) {
             if (drop[size_t(comp[t])]) { rep.removedInputTriangles++; continue; }
@@ -383,7 +392,7 @@ Mesh repairMesh(const Mesh& input, const RepairOptions& opt, RepairReport* repor
         }
         src.idx = std::move(keep);
         compact(src);
-        computeNormals(src);
+        src.nrm.clear();
     }
 
     // --- grid
@@ -414,7 +423,7 @@ Mesh repairMesh(const Mesh& input, const RepairOptions& opt, RepairReport* repor
     auto flood = [&](int radius, Bytes& label) {
         label.assign(N, 0);
         auto d2 = distance2(g, radius, touches);
-        const uint16_t core = uint16_t(radius * radius);
+        const uint32_t core = uint32_t(radius * radius);
         std::vector<size_t> st{0};
         label[0] = 1; // the grid border is always further than `radius` away from the surface or treated as open
         while (!st.empty()) {
@@ -432,7 +441,7 @@ Mesh repairMesh(const Mesh& input, const RepairOptions& opt, RepairReport* repor
             forNeighbors(g, i, [&](size_t q, size_t, int) { rim |= d2[q] < core; });
             if (rim) bucket[core].push_back(i);
         }
-        for (int lv = core; lv >= 0; lv--) {
+        for (int lv = int(core); lv >= 0; lv--) {
             auto& b = bucket[size_t(lv)];
             for (size_t k = 0; k < b.size(); k++) { // grows while iterating
                 size_t n = b[k];
@@ -440,7 +449,7 @@ Mesh repairMesh(const Mesh& input, const RepairOptions& opt, RepairReport* repor
                 forNeighbors(g, n, [&](size_t q, size_t en, int a) {
                     if (label[q] || cr.lo[a][en]) return;
                     label[q] = l;
-                    size_t to = size_t(std::min<int>(lv, d2[q]));
+                    size_t to = size_t(std::min<int>(lv, int(d2[q])));
                     if (to == size_t(lv)) b.push_back(q);
                     else bucket[to].push_back(q);
                 });
@@ -499,7 +508,7 @@ Mesh repairMesh(const Mesh& input, const RepairOptions& opt, RepairReport* repor
             std::vector<size_t> front, next;
             for (size_t i : rim) if (levelOf(comp[i]) == k) front.push_back(i);
             if (front.empty()) continue;
-            const uint16_t cover = uint16_t(r * r);
+            const uint32_t cover = uint32_t(r * r);
             auto ds = distance2(g, r, touches);
             auto dc = distance2(g, r, [&](size_t i) { return (label[i] == 1 || label[i] == 3) && ds[i] >= cover; });
             auto claim = [&](size_t q) {
@@ -580,6 +589,7 @@ Mesh repairMesh(const Mesh& input, const RepairOptions& opt, RepairReport* repor
         if (!f) break;
         fillPockets(g, inside);
     }
+    if (std::find(inside.begin(), inside.end(), uint8_t(1)) == inside.end()) throw std::runtime_error("the input encloses no volume at this resolution (an open sheet, or parts thinner than the flake limit)");
     log("clean labels");
 
     // --- dual surface extraction, one vertex per mixed cell (Gibson 1998 surface nets)
@@ -672,6 +682,7 @@ Mesh repairMesh(const Mesh& input, const RepairOptions& opt, RepairReport* repor
 
     // --- put vertices back onto the input surface, fair what has no input underneath
     Bvh bvh(src);
+    orientOutwards(src, bvh, g, inside);
     Adjacency adj = buildAdjacency(out);
     size_t nv = out.pos.size();
     auto smoothStep = [&](const std::vector<uint8_t>* only, float k) {

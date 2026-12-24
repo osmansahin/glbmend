@@ -1,6 +1,19 @@
 #include "mk/glb.hpp"
+#include "mk/files.hpp"
+#include <charconv>
 #include <cstdio>
+#include <cstdlib>
+#include <cstring>
 #include <stdexcept>
+#include <tuple>
+
+// Numbers in JSON use a decimal point; atof would follow the locale of the host program.
+static double parseNumber(const char* s) {
+    double v = 0;
+    std::from_chars(s, s + std::strlen(s), v);
+    return v;
+}
+#define CGLTF_ATOF(str) parseNumber(str)
 #define CGLTF_IMPLEMENTATION
 #include "cgltf.h"
 
@@ -12,121 +25,189 @@ static Image decodeView(const cgltf_texture* t) {
     return d ? decodeImage(d, t->image->buffer_view->size) : Image{};
 }
 
-static void addNode(const cgltf_node* n, Model& out) {
-    if (n->mesh) {
-        float w[16];
-        cgltf_node_transform_world(n, w);
-        auto point = [&](V3 p) {
-            return V3{w[0] * p.x + w[4] * p.y + w[8] * p.z + w[12], w[1] * p.x + w[5] * p.y + w[9] * p.z + w[13], w[2] * p.x + w[6] * p.y + w[10] * p.z + w[14]};
-        };
-        V3 cx{w[0], w[1], w[2]}, cy{w[4], w[5], w[6]}, cz{w[8], w[9], w[10]};
+static Material readMaterial(const cgltf_material* in) {
+    Material mt;
+    if (!in) return mt;
+    if (in->name) mt.name = in->name;
+    mt.doubleSided = in->double_sided;
+    if (in->has_pbr_metallic_roughness) {
+        const auto& p = in->pbr_metallic_roughness;
+        mt.baseColor = {p.base_color_factor[0], p.base_color_factor[1], p.base_color_factor[2]};
+        mt.roughness = p.roughness_factor;
+        mt.metallic = p.metallic_factor;
+        mt.baseColorTex = decodeView(p.base_color_texture.texture);
+        mt.metallicRoughnessTex = decodeView(p.metallic_roughness_texture.texture);
+    }
+    mt.normalTex = decodeView(in->normal_texture.texture);
+    mt.occlusionInOrm = in->occlusion_texture.texture && in->occlusion_texture.texture == in->pbr_metallic_roughness.metallic_roughness_texture.texture;
+    return mt;
+}
+
+[[noreturn]] static void compressed() {
+    throw std::runtime_error("the geometry is compressed (Draco or meshopt) and must be decompressed first, for example with gltf-transform");
+}
+// Reads a whole accessor as floats. cgltf reports missing data only through return values.
+static std::vector<float> readFloats(const cgltf_accessor* a, size_t comps) {
+    if (!a->is_sparse && (!a->buffer_view || !cgltf_buffer_view_data(a->buffer_view))) compressed();
+    std::vector<float> v(a->count * comps, 0.f);
+    for (size_t i = 0; i < a->count; i++)
+        if (!cgltf_accessor_read_float(a, i, &v[i * comps], comps)) throw std::runtime_error("unreadable vertex data");
+    return v;
+}
+
+struct Loader {
+    struct Part {
+        std::tuple<const cgltf_material*, bool, bool, bool, bool> key; // material, normals, UVs, tangents, colours
+        Model model;
+    };
+    std::vector<Part> parts;
+
+    void node(const cgltf_node* n) {
+        if (n->mesh) {
+            float w[16];
+            cgltf_node_transform_world(n, w);
+            for (size_t i = 0; i < n->mesh->primitives_count; i++) primitive(n->mesh->primitives[i], w);
+        }
+        for (size_t i = 0; i < n->children_count; i++) node(n->children[i]);
+    }
+
+    void primitive(const cgltf_primitive& pr, const float* w) {
+        if (pr.type != cgltf_primitive_type_triangles) return;
+        const cgltf_accessor *pos = nullptr, *nrm = nullptr, *uv = nullptr, *col = nullptr, *tan = nullptr;
+        for (size_t a = 0; a < pr.attributes_count; a++) {
+            const auto& at = pr.attributes[a];
+            if (at.type == cgltf_attribute_type_position) pos = at.data;
+            if (at.type == cgltf_attribute_type_normal) nrm = at.data;
+            if (at.type == cgltf_attribute_type_tangent) tan = at.data;
+            if (at.type == cgltf_attribute_type_texcoord && at.index == 0) uv = at.data;
+            if (at.type == cgltf_attribute_type_color && at.index == 0) col = at.data;
+        }
+        if (!pos) return;
+        const size_t cnt = pos->count;
+        for (const cgltf_accessor* a : {nrm, uv, col, tan}) if (a && a->count != cnt) throw std::runtime_error("vertex attributes of different length");
+        auto key = std::make_tuple(pr.material, nrm != nullptr, uv != nullptr, tan != nullptr, col != nullptr);
+        size_t k = 0;
+        while (k < parts.size() && parts[k].key != key) k++;
+        if (k == parts.size()) parts.push_back({key, Model{{}, readMaterial(pr.material)}});
+        Mesh& m = parts[k].model.mesh;
+
+        V3 cx{w[0], w[1], w[2]}, cy{w[4], w[5], w[6]}, cz{w[8], w[9], w[10]}, move{w[12], w[13], w[14]};
         V3 rx = cross(cy, cz), ry = cross(cz, cx), rz = cross(cx, cy); // cofactors transform normals
         bool mirrored = dot(cx, rx) < 0;
-        for (size_t pi = 0; pi < n->mesh->primitives_count; pi++) {
-            const cgltf_primitive& pr = n->mesh->primitives[pi];
-            if (pr.type != cgltf_primitive_type_triangles) continue;
-            const cgltf_accessor *pos = nullptr, *nrm = nullptr, *uv = nullptr, *col = nullptr, *tan = nullptr;
-            for (size_t a = 0; a < pr.attributes_count; a++) {
-                const auto& at = pr.attributes[a];
-                if (at.type == cgltf_attribute_type_position) pos = at.data;
-                if (at.type == cgltf_attribute_type_normal) nrm = at.data;
-                if (at.type == cgltf_attribute_type_tangent) tan = at.data;
-                if (at.type == cgltf_attribute_type_texcoord && at.index == 0) uv = at.data;
-                if (at.type == cgltf_attribute_type_color && at.index == 0) col = at.data;
+        const size_t base = m.pos.size();
+        std::vector<float> f = readFloats(pos, 3);
+        for (size_t i = 0; i < cnt; i++) m.pos.push_back(cx * f[i * 3] + cy * f[i * 3 + 1] + cz * f[i * 3 + 2] + move);
+        if (nrm) {
+            f = readFloats(nrm, 3);
+            for (size_t i = 0; i < cnt; i++) m.nrm.push_back(normalize(rx * f[i * 3] + ry * f[i * 3 + 1] + rz * f[i * 3 + 2]) * (mirrored ? -1.f : 1.f));
+        }
+        if (tan) {
+            f = readFloats(tan, 4);
+            for (size_t i = 0; i < cnt; i++) m.tan.push_back(V4(normalize(cx * f[i * 4] + cy * f[i * 4 + 1] + cz * f[i * 4 + 2]), mirrored ? -f[i * 4 + 3] : f[i * 4 + 3]));
+        }
+        if (uv) {
+            f = readFloats(uv, 2);
+            for (size_t i = 0; i < cnt; i++) m.uv.push_back({f[i * 2], f[i * 2 + 1]});
+        }
+        if (col) {
+            f = readFloats(col, 4); // the fourth value stays 0 for RGB colours
+            for (size_t i = 0; i < cnt; i++) m.col.push_back({f[i * 4], f[i * 4 + 1], f[i * 4 + 2]});
+        }
+        if (pr.indices && !pr.indices->is_sparse && (!pr.indices->buffer_view || !cgltf_buffer_view_data(pr.indices->buffer_view))) compressed();
+        size_t ni = pr.indices ? pr.indices->count : cnt;
+        for (size_t i = 0; i + 2 < ni; i += 3) {
+            uint32_t q[3];
+            for (size_t c = 0; c < 3; c++) {
+                size_t v = pr.indices ? cgltf_accessor_read_index(pr.indices, i + c) : i + c;
+                if (v >= cnt) throw std::runtime_error("face index out of range");
+                q[c] = uint32_t(base + v);
             }
-            if (!pos) continue;
-            Mesh& m = out.mesh;
-            size_t base = m.pos.size(), cnt = pos->count;
-            m.pos.resize(base + cnt);
-            for (size_t i = 0; i < cnt; i++) {
-                float f[4]{};
-                cgltf_accessor_read_float(pos, i, f, 3);
-                m.pos[base + i] = point({f[0], f[1], f[2]});
-            }
-            if (nrm) {
-                m.nrm.resize(base + cnt);
-                for (size_t i = 0; i < cnt; i++) {
-                    float f[4]{};
-                    cgltf_accessor_read_float(nrm, i, f, 3);
-                    m.nrm[base + i] = normalize(rx * f[0] + ry * f[1] + rz * f[2]) * (mirrored ? -1.f : 1.f);
-                }
-            }
-            if (tan) {
-                m.tan.resize(base + cnt);
-                for (size_t i = 0; i < cnt; i++) {
-                    float f[4]{};
-                    cgltf_accessor_read_float(tan, i, f, 4);
-                    m.tan[base + i] = V4(normalize(cx * f[0] + cy * f[1] + cz * f[2]), mirrored ? -f[3] : f[3]);
-                }
-            }
-            if (uv) {
-                m.uv.resize(base + cnt);
-                for (size_t i = 0; i < cnt; i++) {
-                    float f[4]{};
-                    cgltf_accessor_read_float(uv, i, f, 2);
-                    m.uv[base + i] = {f[0], f[1]};
-                }
-            }
-            if (col) {
-                m.col.resize(base + cnt, {1, 1, 1});
-                for (size_t i = 0; i < cnt; i++) {
-                    float f[4]{};
-                    cgltf_accessor_read_float(col, i, f, 4);
-                    m.col[base + i] = {f[0], f[1], f[2]};
-                }
-            }
-            size_t ni = pr.indices ? pr.indices->count : cnt;
-            for (size_t i = 0; i + 2 < ni; i += 3) {
-                uint32_t q[3];
-                for (size_t k = 0; k < 3; k++) q[k] = uint32_t(base + (pr.indices ? cgltf_accessor_read_index(pr.indices, i + k) : i + k));
-                if (mirrored) std::swap(q[1], q[2]);
-                m.idx.insert(m.idx.end(), q, q + 3);
-            }
-            if (pr.material) {
-                Material& mt = out.material;
-                if (pr.material->name) mt.name = pr.material->name;
-                mt.doubleSided = pr.material->double_sided;
-                if (pr.material->has_pbr_metallic_roughness) {
-                    const auto& p = pr.material->pbr_metallic_roughness;
-                    mt.baseColor = {p.base_color_factor[0], p.base_color_factor[1], p.base_color_factor[2]};
-                    mt.roughness = p.roughness_factor;
-                    mt.metallic = p.metallic_factor;
-                    mt.baseColorTex = decodeView(p.base_color_texture.texture);
-                    mt.metallicRoughnessTex = decodeView(p.metallic_roughness_texture.texture);
-                }
-                mt.normalTex = decodeView(pr.material->normal_texture.texture);
-                mt.occlusionInOrm = pr.material->occlusion_texture.texture && pr.material->occlusion_texture.texture == pr.material->pbr_metallic_roughness.metallic_roughness_texture.texture;
-            }
+            if (mirrored) std::swap(q[1], q[2]);
+            m.idx.insert(m.idx.end(), q, q + 3);
         }
     }
-    for (size_t i = 0; i < n->children_count; i++) addNode(n->children[i], out);
-}
+};
 
-Model loadGlb(const std::string& path) {
+static cgltf_result readForParser(const cgltf_memory_options*, const cgltf_file_options*, const char* path, cgltf_size* size, void** data) {
+    try {
+        auto b = readFile(path);
+        *data = std::malloc(b.size() + 1);
+        if (!*data) return cgltf_result_out_of_memory;
+        std::memcpy(*data, b.data(), b.size());
+        *size = b.size();
+        return cgltf_result_success;
+    } catch (const std::exception&) {
+        return cgltf_result_file_not_found;
+    }
+}
+static void releaseForParser(const cgltf_memory_options*, const cgltf_file_options*, void* data, cgltf_size) { std::free(data); }
+
+std::vector<Model> loadGlbParts(const std::string& path) {
     cgltf_options opt{};
+    opt.file.read = readForParser;
+    opt.file.release = releaseForParser;
     cgltf_data* d = nullptr;
-    if (cgltf_parse_file(&opt, path.c_str(), &d) != cgltf_result_success) throw std::runtime_error("cannot parse " + path);
+    cgltf_result r = cgltf_parse_file(&opt, path.c_str(), &d);
+    if (r == cgltf_result_file_not_found) throw std::runtime_error("cannot open " + path);
+    if (r != cgltf_result_success) throw std::runtime_error("cannot parse " + path);
     struct Guard { cgltf_data* d; ~Guard() { cgltf_free(d); } } guard{d};
+    // Extensions that only describe looks may be ignored, anything else would change the shape.
+    for (size_t i = 0; i < d->extensions_required_count; i++) {
+        std::string e = d->extensions_required[i];
+        if (e.find("draco") != std::string::npos || e.find("meshopt") != std::string::npos) throw std::runtime_error(path + ": " + e + ": the geometry is compressed and must be decompressed first, for example with gltf-transform");
+        bool looks = e == "KHR_mesh_quantization" || e.rfind("KHR_materials_", 0) == 0 || e.find("_texture_") != std::string::npos || e.rfind("KHR_lights_", 0) == 0;
+        if (!looks) throw std::runtime_error(path + " needs the unsupported glTF extension " + e);
+    }
     if (cgltf_load_buffers(&opt, d, path.c_str()) != cgltf_result_success) throw std::runtime_error("cannot load buffers of " + path);
     if (cgltf_validate(d) != cgltf_result_success) throw std::runtime_error("invalid glTF " + path);
-    Model m;
-    const cgltf_scene* sc = d->scene ? d->scene : (d->scenes_count ? d->scenes : nullptr);
-    if (sc) for (size_t i = 0; i < sc->nodes_count; i++) addNode(sc->nodes[i], m);
-    else for (size_t i = 0; i < d->nodes_count; i++) if (!d->nodes[i].parent) addNode(&d->nodes[i], m);
-    // Keep optional attributes only when every primitive provided them.
-    size_t n = m.mesh.pos.size();
-    if (m.mesh.nrm.size() != n) m.mesh.nrm.clear();
-    if (m.mesh.uv.size() != n) m.mesh.uv.clear();
-    if (m.mesh.tan.size() != n) m.mesh.tan.clear();
-    if (!m.mesh.col.empty()) m.mesh.col.resize(n, {1, 1, 1});
-    if (m.mesh.idx.empty()) throw std::runtime_error("no triangles in " + path);
-    return m;
+    Loader l;
+    try {
+        const cgltf_scene* sc = d->scene ? d->scene : (d->scenes_count ? d->scenes : nullptr);
+        if (sc) for (size_t i = 0; i < sc->nodes_count; i++) l.node(sc->nodes[i]);
+        else for (size_t i = 0; i < d->nodes_count; i++) if (!d->nodes[i].parent) l.node(&d->nodes[i]);
+    } catch (const std::runtime_error& e) {
+        throw std::runtime_error(path + ": " + e.what());
+    }
+    std::vector<Model> parts;
+    for (auto& p : l.parts) {
+        dropNonFinite(p.model.mesh);
+        for (V3 n : p.model.mesh.nrm) if (!(length2(n) < 2)) { p.model.mesh.nrm.clear(); break; } // NaN: computed again later
+        if (!p.model.mesh.idx.empty()) parts.push_back(std::move(p.model));
+    }
+    if (parts.empty()) throw std::runtime_error("no triangles in " + path);
+    return parts;
 }
 
+Model mergeParts(std::vector<Model> parts) {
+    if (parts.empty()) return {};
+    if (parts.size() == 1) return std::move(parts[0]);
+    bool nrm = true;
+    for (const Model& p : parts) nrm &= !p.mesh.nrm.empty();
+    Model o;
+    for (Model& p : parts) {
+        Mesh& m = p.mesh;
+        const Material& mt = p.material;
+        uint32_t base = uint32_t(o.mesh.pos.size());
+        for (size_t i = 0; i < m.pos.size(); i++) {
+            V3 c = mt.baseColor * (m.col.empty() ? V3{1, 1, 1} : m.col[i]);
+            if (mt.baseColorTex.w && !m.uv.empty()) {
+                float x = m.uv[i].x - std::floor(m.uv[i].x), y = m.uv[i].y - std::floor(m.uv[i].y);
+                c = c * srgbToLinear(mt.baseColorTex.sample(x * float(mt.baseColorTex.w), y * float(mt.baseColorTex.h)).xyz());
+            }
+            o.mesh.col.push_back(c);
+        }
+        o.mesh.pos.insert(o.mesh.pos.end(), m.pos.begin(), m.pos.end());
+        if (nrm) o.mesh.nrm.insert(o.mesh.nrm.end(), m.nrm.begin(), m.nrm.end());
+        for (uint32_t i : m.idx) o.mesh.idx.push_back(base + i);
+    }
+    return o;
+}
+
+Model loadGlb(const std::string& path) { return mergeParts(loadGlbParts(path)); }
+
 static std::string num(float v) {
-    char b[48];
-    std::snprintf(b, sizeof b, "%.9g", double(v));
-    return b;
+    char b[48]; // like printf("%.9g"), but independent of the locale
+    return std::string(b, std::to_chars(b, b + sizeof b, v, std::chars_format::general, 9).ptr);
 }
 
 void saveGlb(const std::string& path, const Model& model) {
@@ -185,7 +266,7 @@ void saveGlb(const std::string& path, const Model& model) {
     while (js.size() % 4) js += ' ';
     size_t total = 12 + 8 + js.size() + 8 + bin.size();
     if (total > 0xffffffffull) throw std::runtime_error("GLB larger than 4 GiB");
-    FILE* f = std::fopen(path.c_str(), "wb");
+    FILE* f = openFile(path, "wb");
     if (!f) throw std::runtime_error("cannot write " + path);
     uint32_t head[5] = {0x46546C67u, 2u, uint32_t(total), uint32_t(js.size()), 0x4E4F534Au};
     uint32_t bh[2] = {uint32_t(bin.size()), 0x004E4942u};

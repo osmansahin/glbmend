@@ -35,7 +35,10 @@ struct Topology {
 Topology analyzeTopology(const Mesh& m);
 
 // Merge vertices with identical positions (attributes of the first occurrence are kept).
-Mesh weldPositions(const Mesh& m);
+// `newIndex` (optional) receives the merged index of every vertex.
+Mesh weldPositions(const Mesh& m, std::vector<uint32_t>* newIndex = nullptr);
+// Removes triangles with NaN, infinite or absurdly large coordinates; returns how many.
+size_t dropNonFinite(Mesh& m);
 // Component id for every triangle; returns the component count.
 int triangleComponents(const Mesh& m, std::vector<int>& comp);
 void computeNormals(Mesh& m); // angle weighted
@@ -45,6 +48,9 @@ struct Adjacency {
     std::vector<uint32_t> start, nbr;
 };
 Adjacency buildAdjacency(const Mesh& m);
+// Same, but vertices that share a position (UV seams, flat shading) are neighbours of each other
+// and of each other's neighbours.
+Adjacency weldedAdjacency(const Mesh& m);
 void compact(Mesh& m); // drop unreferenced vertices
 
 } // namespace mk

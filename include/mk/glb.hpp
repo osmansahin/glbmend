@@ -22,8 +22,15 @@ struct Model {
     Material material;
 };
 
-// Merges every triangle primitive of the default scene, node transforms applied.
-Model loadGlb(const std::string& path);
+// Paths are UTF-8 on every system.
+//
+// One model per material (and set of vertex attributes) of the default scene, node transforms applied.
+// Throws when the file needs decompression or another extension that changes the geometry.
+std::vector<Model> loadGlbParts(const std::string& path);
+// Joins the parts to one mesh. Several materials do not fit one Model, so with more than one part
+// the base colours are sampled to vertex colours, and normals survive only when every part has them.
+Model mergeParts(std::vector<Model> parts);
+Model loadGlb(const std::string& path); // mergeParts(loadGlbParts(path))
 void saveGlb(const std::string& path, const Model& model);
 
 } // namespace mk

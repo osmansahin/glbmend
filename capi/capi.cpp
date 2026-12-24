@@ -4,6 +4,7 @@
 #include "mk/glb.hpp"
 #include "mk/parallel.hpp"
 #include "mk/repair.hpp"
+#include <cmath>
 #include <memory>
 #include <stdexcept>
 #include <string>
@@ -38,13 +39,12 @@ template <class F> mk_status guard(F&& f) {
 mk::Image toImage(const mk_view& v) {
     need(v.rgba && v.width > 0 && v.height > 0, "view without pixels");
     mk::Image im(v.width, v.height);
-    bool any = false;
     for (size_t i = 0; i < im.px.size(); i++) {
         const uint8_t* p = v.rgba + i * 4;
         im.px[i] = {p[0] / 255.f, p[1] / 255.f, p[2] / 255.f, p[3] / 255.f};
-        any |= p[3] > 127;
     }
-    need(any, "the view's alpha channel is empty; it must mask the object");
+    std::string problem = mk::maskProblem(im);
+    need(problem.empty(), problem.c_str());
     return im;
 }
 
@@ -74,6 +74,7 @@ mk_status mk_mesh_create(const float* xyz, size_t nv, const uint32_t* f, size_t 
         for (size_t i = 0; i < nv; i++) r->m.pos[i] = {xyz[i * 3], xyz[i * 3 + 1], xyz[i * 3 + 2]};
         r->m.idx.assign(f, f + nt * 3);
         for (uint32_t i : r->m.idx) need(i < nv, "face index out of range");
+        for (size_t i = 0; i < nv * 3; i++) need(std::fabs(xyz[i]) < 1e18f, "vertex coordinates must be finite numbers");
         mk::computeNormals(r->m);
         *out = r.release();
     });
@@ -108,6 +109,7 @@ mk_status mk_repair(const mk_mesh* in, const mk_repair_options* o, mk_mesh** out
             need(o->struct_size >= sizeof(mk_repair_options), "struct_size not set; call mk_repair_defaults first");
             need(o->resolution >= 16 && o->resolution <= 2048, "resolution must be between 16 and 2048");
             r.resolution = o->resolution;
+            need(o->hole_radius >= 0 && o->hole_radius <= 0.5 && o->flake_thickness >= 0 && o->flake_thickness <= 0.5, "hole_radius and flake_thickness must be between 0 and 0.5");
             r.holeRadius = o->hole_radius;
             r.flakeThickness = o->flake_thickness;
             r.minComponent = o->min_component;

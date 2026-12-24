@@ -8,7 +8,7 @@
 namespace mk {
 
 struct SceneObject {
-    Model model;
+    std::vector<Model> parts; // one per material, see loadGlbParts
     V3 position{0, 0, 0}; // ground contact point: x, z in scene units (y lifts the object)
     float height = 1;     // final height in scene units
     float yaw = 0;        // degrees around the vertical axis

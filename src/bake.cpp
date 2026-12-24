@@ -11,9 +11,18 @@ namespace mk {
 
 Mesh unwrap(const Mesh& m, int texture, int padding, size_t* charts, float* util) {
     struct Guard { xatlas::Atlas* a = xatlas::Create(); ~Guard() { xatlas::Destroy(a); } } g;
+    // xatlas skips triangles below a fixed area, so it gets the mesh at a scale where the average
+    // triangle has an area of about one. A power of two keeps the shape exact.
+    double area = 0;
+    for (size_t t = 0; t < m.idx.size(); t += 3) area += length(cross(m.pos[m.idx[t + 1]] - m.pos[m.idx[t]], m.pos[m.idx[t + 2]] - m.pos[m.idx[t]])) * 0.5;
+    if (!(area > 0)) throw std::runtime_error("cannot unwrap a mesh without surface area");
+    const double unit = std::exp2(std::round(0.5 * std::log2(double(m.triangleCount()) / area)));
+    std::vector<V3> pos(m.pos);
+    for (V3& p : pos) p = p * float(unit);
+    area *= unit * unit;
     xatlas::MeshDecl d;
-    d.vertexCount = uint32_t(m.pos.size());
-    d.vertexPositionData = m.pos.data();
+    d.vertexCount = uint32_t(pos.size());
+    d.vertexPositionData = pos.data();
     d.vertexPositionStride = sizeof(V3);
     if (!m.nrm.empty()) {
         d.vertexNormalData = m.nrm.data();
@@ -35,16 +44,26 @@ Mesh unwrap(const Mesh& m, int texture, int padding, size_t* charts, float* util
     po.blockAlign = true;    // coarse placement steps, much faster packing
     xatlas::ComputeCharts(g.a, co);
     // One texture only: lower the density until everything fits a single page.
-    double area = 0;
-    for (size_t t = 0; t < m.idx.size(); t += 3) area += length(cross(m.pos[m.idx[t + 1]] - m.pos[m.idx[t]], m.pos[m.idx[t + 2]] - m.pos[m.idx[t]])) * 0.5;
     float density = float(std::sqrt(texture * double(texture) * 0.72 / std::max(area, 1e-12)));
-    for (int it = 0; it < 14; it++) {
+    auto fits = [&] {
         po.texelsPerUnit = density;
         xatlas::PackCharts(g.a, po);
-        if (g.a->atlasCount <= 1 && g.a->width <= uint32_t(texture) && g.a->height <= uint32_t(texture)) break;
-        density *= 0.95f;
+        return g.a->atlasCount == 1 && g.a->width > 0 && g.a->width <= uint32_t(texture) && g.a->height <= uint32_t(texture);
+    };
+    bool ok = false;
+    for (int it = 0; it < 14 && !ok; it++) {
+        ok = fits();
+        if (!ok) density *= 0.95f;
     }
-    if (g.a->atlasCount != 1 || g.a->width == 0) throw std::runtime_error("xatlas could not fit the charts into one texture");
+    // Many charts on a small texture: shrink faster, then give up space between the charts.
+    for (int it = 0; it < 24 && !ok; it++) {
+        if (it % 6 == 5) {
+            po.padding /= 2;
+            po.blockAlign = false;
+        } else density *= 0.8f;
+        ok = fits();
+    }
+    if (!ok) throw std::runtime_error("a " + std::to_string(texture) + " pixel texture is too small for the " + std::to_string(g.a->chartCount) + " charts of " + std::to_string(m.triangleCount()) + " triangles: use a larger texture or fewer triangles");
     const xatlas::Mesh& x = g.a->meshes[0];
     Mesh o;
     o.pos.resize(x.vertexCount);
@@ -142,16 +161,42 @@ void padTexture(Image& im, std::vector<uint8_t> cov) {
     for (size_t i = 0; i < im.px.size(); i++) if (!cov[i]) im.px[i] = V4(cur[i].xyz(), 1);
 }
 
+static size_t openEdges(const Mesh& m) {
+    std::vector<uint64_t> e;
+    e.reserve(m.idx.size());
+    for (size_t t = 0; t < m.idx.size(); t += 3)
+        for (size_t k = 0; k < 3; k++) {
+            uint64_t a = m.idx[t + k], b = m.idx[t + (k + 1) % 3];
+            e.push_back(a < b ? a << 32 | b : b << 32 | a);
+        }
+    std::sort(e.begin(), e.end());
+    size_t open = 0;
+    for (size_t i = 0; i < e.size();) {
+        size_t j = i;
+        while (j < e.size() && e[j] == e[i]) j++;
+        open += j - i == 1;
+        i = j;
+    }
+    return open;
+}
+
 Model bakeModel(const Mesh& high, const SurfaceColor* color, const BakeOptions& opt, BakeReport* rep) {
     auto t0 = std::chrono::steady_clock::now();
     auto say = [&](const char* s) {
         if (opt.verbose) std::printf("  [%.1f s] %s\n", std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count(), s);
     };
+    if (opt.samples < 1 || opt.samples > 16) throw std::runtime_error("samples per texel must be between 1 and 16");
+    if (opt.texture < 16 || opt.texture > 16384) throw std::runtime_error("the texture size must be between 16 and 16384");
+    if (opt.triangles < 4 || !high.triangleCount()) throw std::runtime_error("nothing to bake: at least 4 triangles are needed");
     BakeReport r;
     Mesh low = high;
     low.col.clear();
     low.uv.clear();
     low.tan.clear();
+    if (openEdges(low)) { // split vertices (UV seams, flat shading) would tear while simplifying
+        Mesh w = weldPositions(low);
+        if (openEdges(w) < openEdges(low)) low = std::move(w);
+    }
     low = decimate(low, opt.triangles, nullptr, true);
     computeNormals(low);
     r.topology = analyzeTopology(low);
@@ -196,20 +241,27 @@ Model bakeModel(const Mesh& high, const SurfaceColor* color, const BakeOptions& 
     mt.roughness = orm ? 1.f : opt.roughness;
     mt.metallic = orm ? 1.f : opt.metallic;
     std::vector<V3> csum(size_t(T) * size_t(T), {0, 0, 0});
-    std::vector<uint8_t> ccnt(csum.size(), 0), ncov(csum.size(), 0);
-    // Region -> material constants.
+    std::vector<uint16_t> ccnt(csum.size(), 0); // up to 16 x 16 samples
+    std::vector<uint8_t> ncov(csum.size(), 0);
+    // Region -> material constants. Every entry goes to the one picture material with the closest
+    // colour (all its regions); when two entries want the same one, the closer entry wins.
     std::vector<V2> rm;
-    if (color)
-        for (auto& reg : color->regions()) {
-            V2 v{opt.roughness, opt.metallic};
+    if (color) {
+        auto& regs = color->regions();
+        rm.assign(regs.size(), {opt.roughness, opt.metallic});
+        std::vector<float> taken(regs.size(), 1e30f);
+        for (auto& s : opt.materials) {
             float best = 1e30f;
-            for (auto& s : opt.materials) {
+            int material = -1;
+            for (auto& reg : regs) {
                 float d = length2(linearToLab(s.color) - linearToLab(reg.color));
-                if (d < best) { best = d; v = {s.roughness, s.metallic}; }
+                if (d < best) { best = d; material = reg.material; }
             }
-            rm.push_back(v);
+            for (size_t i = 0; i < regs.size(); i++)
+                if (regs[i].material == material && best < taken[i]) { taken[i] = best; rm[i] = {s.roughness, s.metallic}; }
         }
-    int S = color ? std::max(1, opt.samples) : 1;
+    }
+    int S = color ? opt.samples : 1;
     for (int k = 0; k < S * S; k++) {
         float ox = 0.5f - (float(k % S) + 0.5f) / float(S), oy = 0.5f - (float(k / S) + 0.5f) / float(S);
         auto clip = uvClip(ox, oy);

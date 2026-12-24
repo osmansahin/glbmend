@@ -6,7 +6,7 @@
 
 namespace mk {
 
-struct SurfaceMaterial { // roughness and metallic for the region closest to `color`
+struct SurfaceMaterial { // roughness and metallic for the one material whose colour is closest to `color`
     V3 color;            // linear
     float roughness = 0.8f, metallic = 0;
 };
@@ -14,7 +14,7 @@ struct SurfaceMaterial { // roughness and metallic for the region closest to `co
 struct BakeOptions {
     size_t triangles = 150000;
     int texture = 2048;
-    int samples = 2;        // supersampling per axis for the base colour
+    int samples = 2;        // supersampling per axis for the base colour, 1 to 16
     int padding = 4;        // texels between charts
     float roughness = 0.85f, metallic = 0.f;
     std::vector<SurfaceMaterial> materials;

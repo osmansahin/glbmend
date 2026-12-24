@@ -196,6 +196,7 @@ void SurfaceColor::build(const Mesh& m, const std::vector<ReferenceView>& refs, 
     // ---- cameras and clean linear pictures
     for (size_t k = 0; k < refs.size(); k++) {
         View& vw = views_[k];
+        vw.share = float(refs[k].weight);
         FitOptions fo = opt.fit;
         fo.azimuth = refs[k].azimuth;
         fo.elevation = refs[k].elevation;
@@ -637,7 +638,7 @@ void SurfaceColor::build(const Mesh& m, const std::vector<ReferenceView>& refs, 
                 if (px < 0 || py < 0 || px >= W || py >= H) continue;
                 size_t pi = size_t(py) * size_t(W) + size_t(px);
                 if (vw.lab[pi] == 255) w *= 0.15f; // outside the mask: extended colour only
-                vw.weight[i] = w * trust[pi] * float(refs[k].weight);
+                vw.weight[i] = vw.share > 0 ? w * trust[pi] : 0.f;
                 pixelLabel[k][i] = vw.lab[pi];
                 if (vw.shade[pi] == 2) vw.weight[i] = 0;
                 if (w > best[i] && vw.lab[pi] != 255) {
@@ -652,7 +653,7 @@ void SurfaceColor::build(const Mesh& m, const std::vector<ReferenceView>& refs, 
     say("visibility");
 
     // ---- spread regions over the surface; concave creases are expensive to cross
-    Adjacency adj = buildAdjacency(m);
+    Adjacency adj = weldedAdjacency(m);
     std::vector<V3> sn = m.nrm; // slightly smoothed normals describe creases rather than noise
     for (int it = 0; it < 6; it++) {
         std::vector<V3> o(nv);
@@ -684,7 +685,7 @@ void SurfaceColor::build(const Mesh& m, const std::vector<ReferenceView>& refs, 
                 V3 e = m.pos[o] - m.pos[q.v];
                 float len = length(e);
                 V3 dn = sn[o] - sn[q.v];
-                float bend = dot(dn, e) / std::max(len * len, 1e-12f) * side; // curvature, negative in valleys
+                float bend = dot(dn, e) / std::max(len * len, 1e-30f) * side; // curvature, negative in valleys
                 float valley = std::max(0.f, -bend - 4.f), ridge = std::max(0.f, bend - 40.f);
                 // Where a reference sees the surface only creases matter, elsewhere the material counts too.
                 float spread = 1.f;
@@ -697,7 +698,23 @@ void SurfaceColor::build(const Mesh& m, const std::vector<ReferenceView>& refs, 
                 if (q.d + c < dist[o]) { dist[o] = q.d + c; pq.push({dist[o], o, q.l}); }
             }
         }
-        for (uint8_t& l : label_) if (l == 255) l = 0;
+        // Solids that no path reaches continue the nearest labelled surface.
+        if (std::find(label_.begin(), label_.end(), uint8_t(255)) != label_.end()) {
+            Mesh known;
+            known.pos = m.pos;
+            for (size_t t = 0; t < m.idx.size(); t += 3)
+                if (label_[m.idx[t]] != 255 && label_[m.idx[t + 1]] != 255 && label_[m.idx[t + 2]] != 255) known.idx.insert(known.idx.end(), {m.idx[t], m.idx[t + 1], m.idx[t + 2]});
+            Bvh near(known);
+            std::vector<uint8_t> o = label_;
+            parallelFor(nv, 4096, [&](size_t b, size_t e, int) {
+                for (size_t i = b; i < e; i++) {
+                    if (label_[i] != 255) continue;
+                    ClosestHit h = near.closest(m.pos[i]);
+                    o[i] = h.tri < 0 ? uint8_t(0) : label_[known.idx[size_t(h.tri) * 3 + (h.u > 0.5f ? 1 : h.v > 0.5f ? 2 : 0)]];
+                }
+            });
+            label_.swap(o);
+        }
         // Straighten ragged borders by a few rounds of majority voting.
         for (int it = 0; it < 25; it++) {
             std::vector<uint8_t> o = label_;
@@ -849,8 +866,10 @@ void SurfaceColor::build(const Mesh& m, const std::vector<ReferenceView>& refs, 
                     size_t i = size_t(y) * size_t(w) + size_t(x);
                     if (vw.lab[i] != 255 && !vw.shade[i] && mat(vw.lab[i]) == l) dp[i] = 1 + std::min({dp[i - 1], dp[i - size_t(w)], dp[i - size_t(w) - 1]});
                 }
-            int mx = std::min(*std::max_element(dp.begin(), dp.end()), h / 14);
-            if (mx < h / 60) continue;
+            int top = *std::max_element(dp.begin(), dp.end());
+            if (std::min(top, h / 14) < h / 60) continue;
+            // Only every fourth pixel is looked at; a corner at most 3 pixels off still has this size.
+            int mx = std::max(1, std::min(top - 3, h / 14));
             // Among squares of that size prefer even lighting (small variation of the low pass).
             for (int y = 0; y < h; y += 4)
                 for (int x = 0; x < w; x += 4) {
@@ -886,7 +905,7 @@ void SurfaceColor::build(const Mesh& m, const std::vector<ReferenceView>& refs, 
         std::vector<std::vector<V3>> pool(static_cast<size_t>(materials_));
         std::vector<std::vector<V3>> partPool(static_cast<size_t>(nl));
         std::vector<V3> tgt(nv, {0, 0, 0});
-        std::vector<float> conf(nv, 0);
+        std::vector<float> conf(nv, 0), sum(nv, 0); // visibility, and the same with the user's weights
         for (size_t k = 0; k < views_.size(); k++) {
             const View& vw = views_[k];
             parallelFor(nv, 8192, [&](size_t b, size_t e, int) {
@@ -895,14 +914,15 @@ void SurfaceColor::build(const Mesh& m, const std::vector<ReferenceView>& refs, 
                     V3 q = vw.fit.cam.project(m.pos[i]);
                     V2 d = vw.fit.warp.at(q.x, q.y);
                     V3 c = low[k].sample(q.x + d.x, q.y + d.y).xyz() / shading(vw, m.nrm[i], ao_[i]);
-                    tgt[i] += c * vw.weight[i];
+                    tgt[i] += c * (vw.weight[i] * vw.share);
+                    sum[i] += vw.weight[i] * vw.share;
                     conf[i] += vw.weight[i];
                 }
             });
         }
         size_t seen = 0;
         for (size_t i = 0; i < nv; i++) {
-            if (conf[i] > 0) tgt[i] = tgt[i] / conf[i];
+            if (sum[i] > 0) tgt[i] = tgt[i] / sum[i];
             { float w = 0; for (auto& vw : views_) w += vw.weight[i]; seen += w > 0.3f; }
             if (conf[i] > 0.5f && i % 5 == 0) {
                 pool[size_t(mat(label_[i]))].push_back(tgt[i]);
@@ -1001,17 +1021,18 @@ V3 SurfaceColor::evaluate(int tri, float u, float v) const {
     }
     n = normalize(n);
     V3 c{0, 0, 0};
-    float tot = 0;
+    float tot = 0, sum = 0;
     for (const View& vw : views_) {
         float s = vw.weight[q[0]] * w[0] + vw.weight[q[1]] * w[1] + vw.weight[q[2]] * w[2];
         if (s <= 0.002f) continue;
         V3 r = vw.fit.cam.project(p);
         V2 d = vw.fit.warp.at(r.x, r.y);
-        c += vw.lin.sample(r.x + d.x, r.y + d.y).xyz() / shading(vw, n, ao) * s;
+        c += vw.lin.sample(r.x + d.x, r.y + d.y).xyz() / shading(vw, n, ao) * (s * vw.share);
         tot += s;
+        sum += s * vw.share;
     }
     float a = smoothstep(0.05f, 0.55f, tot);
-    if (tot > 0) c = c / tot;
+    if (sum > 0) c = c / sum;
     if (a < 0.999f) {
         V3 g = f * detailAt(detail_[size_t(regions_[label_[q[bestk]]].material)], p, n);
         c = lerp(g, c, a);
