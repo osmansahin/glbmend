@@ -2,14 +2,12 @@
 #include "mk/bvh.hpp"
 #include "mk/files.hpp"
 #include "mk/parallel.hpp"
+#include "pipe.hpp"
 #include <array>
 #include <chrono>
 #include <cstdio>
 #include <filesystem>
 #include <stdexcept>
-#ifndef _WIN32
-#include <csignal>
-#endif
 
 namespace mk {
 namespace {
@@ -231,8 +229,9 @@ SceneReport renderTurntable(std::vector<SceneObject> objs, const std::string& di
         parallelFor(w.light.size(), 256, [&](size_t b, size_t e, int) {
             for (size_t i = b; i < e; i++) w.light[i] = gather(bvh, w.mesh.pos[i], w.mesh.nrm[i], 0.004f, opt.bakeRays, uint32_t(i), false);
         });
-        // One smoothing pass over welded neighbours hides sampling noise.
-        Adjacency adj = buildAdjacency(w.mesh);
+        // One smoothing pass hides sampling noise. Unwrapping doubles the vertices along chart borders;
+        // all copies of a point count alike, or the borders would show as lines.
+        Adjacency adj = weldedAdjacency(w.mesh);
         std::vector<Lit> s(w.light.size());
         parallelFor(s.size(), 4096, [&](size_t b, size_t e, int) {
             for (size_t i = b; i < e; i++) {
@@ -242,7 +241,8 @@ SceneReport renderTurntable(std::vector<SceneObject> objs, const std::string& di
                 for (uint32_t j = adj.start[i]; j < adj.start[i + 1]; j++) {
                     const Lit& o = w.light[adj.nbr[j]];
                     if (dot(w.mesh.nrm[adj.nbr[j]], w.mesh.nrm[i]) < 0.7f) continue;
-                    a.sky += o.sky; a.key += o.key; a.rim += o.rim; n++;
+                    float q = length2(w.mesh.pos[adj.nbr[j]] - w.mesh.pos[i]) == 0 ? 2.f : 1.f;
+                    a.sky += o.sky * q; a.key += o.key * q; a.rim += o.rim * q; n += q;
                 }
                 s[i] = {a.sky / n, a.key / n, a.rim / n};
             }
@@ -283,24 +283,15 @@ SceneReport renderTurntable(std::vector<SceneObject> objs, const std::string& di
     std::printf("  lighting gathered in %.1f s\n", rep.bakeSeconds);
 
     std::filesystem::create_directories(toPath(dir));
-#ifndef _WIN32
-    // A missing ffmpeg closes the pipe; the write must fail instead of ending the program.
-    struct PipeSignal {
-        void (*old)(int) = std::signal(SIGPIPE, SIG_IGN);
-        ~PipeSignal() { std::signal(SIGPIPE, old == SIG_ERR ? SIG_DFL : old); }
-    } pipeSignal;
-#endif
     int frames = std::max(1, int(std::lround(opt.seconds * opt.fps)));
-    std::FILE* pipe = nullptr;
+    ChildPipe pipe;
     std::string mp4 = dir + ".mp4";
     if (opt.still < 0 && !opt.ffmpeg.empty()) {
-        std::string cmd = "\"" + opt.ffmpeg + "\" -y -loglevel error -f rawvideo -pix_fmt rgb24 -s " + std::to_string(opt.w) + "x" + std::to_string(opt.h) + " -r " + std::to_string(opt.fps) +
-                          " -i - -threads 4 -c:v libx264 -preset slow -crf " + std::to_string(opt.crf) + (opt.w % 2 || opt.h % 2 ? " -vf \"pad=ceil(iw/2)*2:ceil(ih/2)*2\"" : "") + " -pix_fmt yuv420p -movflags +faststart \"" + mp4 + "\"";
-#ifdef _WIN32
-        pipe = _wpopen(toPath("\"" + cmd + "\"").c_str(), L"wb");
-#else
-        pipe = popen(cmd.c_str(), "w");
-#endif
+        std::vector<std::string> args = {opt.ffmpeg, "-y", "-loglevel", "error", "-f", "rawvideo", "-pix_fmt", "rgb24", "-s", std::to_string(opt.w) + "x" + std::to_string(opt.h), "-r", std::to_string(opt.fps),
+                                         "-i", "-", "-threads", "4", "-c:v", "libx264", "-preset", "slow", "-crf", std::to_string(opt.crf)};
+        if (opt.w % 2 || opt.h % 2) args.insert(args.end(), {"-vf", "pad=ceil(iw/2)*2:ceil(ih/2)*2"});
+        args.insert(args.end(), {"-pix_fmt", "yuv420p", "-movflags", "+faststart", "file:" + mp4});
+        pipe.start(args);
     }
     t0 = now();
     const int SS = std::max(1, opt.supersample), W = opt.w * SS, H = opt.h * SS;
@@ -420,24 +411,11 @@ SceneReport renderTurntable(std::vector<SceneObject> objs, const std::string& di
                 raw[i * 3 + 1] = uint8_t(im.px[i].y * 255 + 0.5f);
                 raw[i * 3 + 2] = uint8_t(im.px[i].z * 255 + 0.5f);
             }
-            if (std::fwrite(raw.data(), 1, raw.size(), pipe) != raw.size()) {
-#ifdef _WIN32
-                _pclose(pipe);
-#else
-                pclose(pipe);
-#endif
-                pipe = nullptr;
-            }
+            if (!pipe.write(raw.data(), raw.size())) pipe.finish();
         }
         rep.frames++;
     }
-    if (pipe) {
-#ifdef _WIN32
-        rep.video = _pclose(pipe) == 0;
-#else
-        rep.video = pclose(pipe) == 0;
-#endif
-    }
+    if (pipe) rep.video = pipe.finish();
     rep.renderSeconds = now() - t0;
     return rep;
 }

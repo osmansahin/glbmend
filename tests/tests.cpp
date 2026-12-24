@@ -9,8 +9,10 @@
 #include "mk/raster.hpp"
 #include "mk/render.hpp"
 #include "mk/repair.hpp"
+#include "mk/scene.hpp"
 #include "../src/grid.hpp"
 #include <algorithm>
+#include <atomic>
 #include <clocale>
 #include <cstdio>
 #include <cstdlib>
@@ -21,6 +23,7 @@
 #include <random>
 #include <stdexcept>
 #include <string>
+#include <thread>
 
 using namespace mk;
 
@@ -699,6 +702,18 @@ static void testViewWeight() {
     for (size_t i = 0; i < m.pos.size(); i++) if (m.nrm[i].z < -0.7f) worst = std::max(worst, double(length(c[1][i] - c[0][i])));
     std::printf("  back view, weight 0.3 against 1: largest change %.4f\n", worst);
     CHECK(worst < 0.01);
+    // Weight 0: the picture must not colour any spot, also not those that no other view shows.
+    back.weight = 0;
+    SurfaceColor none;
+    none.build(m, {front, back}, quietColor());
+    size_t green = 0;
+    for (V3 v : none.vertexColors()) green += v.y > v.x;
+    CHECK(green == 0);
+    front.weight = 0;
+    bool refused = false;
+    try { none.build(m, {front, back}, quietColor()); } catch (const std::exception&) { refused = true; }
+    CHECK(refused);
+    front.weight = 1;
     // With painted light, shading removal must run for the weak view too.
     ReferenceView lit = frontPicture(m, [](V3 p) { float l = 0.8f + 0.5f * p.y; return V4{0.3f * l, 0.8f * l, 0.35f * l, 1}; }, 90);
     ColorOptions o = quietColor();
@@ -878,6 +893,144 @@ static void testLocaleAndPaths() {
     std::filesystem::remove_all(d);
 }
 
+// Triangles whose distance grows by a constant factor make every split peel off a few of them.
+static void testDeepTree() {
+    Mesh m;
+    std::vector<V3> mid;
+    for (double x = 1e-37; x < 1e14; x *= 17)
+        for (int a = 0; a < 3; a++) {
+            float p = float(x * std::pow(17.0, a / 3.0));
+            uint32_t n = uint32_t(m.pos.size());
+            V3 q{0, 0, 0};
+            q[a] = p;
+            V3 r = q, s = q;
+            r[(a + 1) % 3] = p * 1e-3f;
+            s[(a + 2) % 3] = p * 1e-3f;
+            m.pos.insert(m.pos.end(), {q, r, s});
+            m.idx.insert(m.idx.end(), {n, n + 1, n + 2});
+            mid.push_back((q + r + s) / 3.f);
+        }
+    Bvh b(m);
+    CHECK(b.depth() <= Bvh::kMaxDepth);
+    std::printf("  %zu triangles, depth %d\n", m.triangleCount(), b.depth());
+    for (size_t t = 0; t < mid.size(); t++) {
+        if (length(mid[t]) < 1e-6f || length(mid[t]) > 1e6f) continue; // squares of the rest leave the range of float
+        ClosestHit h = b.closest(mid[t] * 1.0001f);
+        CHECK(h.tri == int(t));
+        V3 n = normalize(cross(m.pos[t * 3 + 1] - m.pos[t * 3], m.pos[t * 3 + 2] - m.pos[t * 3]));
+        float d = length(mid[t]) * 0.01f;
+        RayHit r = b.raycast(mid[t] + n * d, -n, 0, d * 2);
+        CHECK(r.tri == int(t));
+    }
+    // Equal boxes cannot be told apart by position; the depth must stay logarithmic.
+    Mesh same;
+    for (uint32_t i = 0; i < 3000; i++) {
+        same.pos.insert(same.pos.end(), {{0, 0, 0}, {1, 0, 0}, {0, 1, 0}});
+        same.idx.insert(same.idx.end(), {i * 3, i * 3 + 1, i * 3 + 2});
+    }
+    CHECK(Bvh(same).depth() < 20);
+}
+
+static void testThreadCountChanges() {
+    // Another thread of the program may change the thread cap at any time.
+    Mesh m = sphere(60, 30, 0.5f);
+    for (size_t i = 0; i < m.pos.size(); i++) m.pos[i] *= 1 + 0.12f * float(std::sin(double(i) * 12.9898));
+    std::atomic<bool> stop{false};
+    std::thread other([&] { for (int i = 0; !stop; i++) setThreadCount(i % 2 ? 16 : 1); });
+    size_t triangles = 0;
+    bool same = true;
+    for (int i = 0; i < 25; i++) {
+        size_t n = repairMesh(m, quiet(72)).triangleCount();
+        if (!triangles) triangles = n;
+        same &= n == triangles;
+    }
+    stop = true;
+    other.join();
+    setThreadCount(6);
+    CHECK(same);
+}
+
+static void testSeamLighting() {
+    // The same ball once as one surface and once cut along every edge, as unwrapping does at chart borders.
+    Model ball, cut;
+    ball.mesh = sphere(48, 24, 0.5f);
+    for (V3 p : ball.mesh.pos) ball.mesh.nrm.push_back(normalize(p));
+    for (uint32_t i : ball.mesh.idx) {
+        cut.mesh.idx.push_back(uint32_t(cut.mesh.pos.size()));
+        cut.mesh.pos.push_back(ball.mesh.pos[i]);
+        cut.mesh.nrm.push_back(ball.mesh.nrm[i]);
+    }
+    const std::string dir = (std::filesystem::temp_directory_path() / "mk_test_seams").string();
+    auto shot = [&](const Model& m, int rays) {
+        SceneOptions o;
+        o.w = o.h = 160;
+        o.supersample = 1;
+        o.still = 0;
+        o.lightmap = 64;
+        o.rug = false;
+        o.bakeRays = rays;
+        SceneObject b;
+        b.parts = {m};
+        renderTurntable({b}, dir, o);
+        return loadImage(dir + "/frame_0000.png");
+    };
+    Image exact = shot(ball, 4096), one = shot(ball, 24), split = shot(cut, 24);
+    auto error = [&](const Image& a) {
+        double s = 0;
+        int n = 0;
+        for (int y = 45; y < 100; y++)
+            for (int x = 55; x < 105; x++, n++) s += length2(a.at(x, y).xyz() - exact.at(x, y).xyz());
+        return std::sqrt(s / n);
+    };
+    double whole = error(one), seams = error(split);
+    std::printf("  lighting noise: one surface %.4f, cut along every edge %.4f\n", whole, seams);
+    CHECK(seams < whole * 1.05);
+    std::filesystem::remove_all(dir);
+}
+
+static void testManyRegions() {
+    // Four busy pictures have more areas together than fit into 8 bits; the last ones must still count.
+    Mesh m = sphere(160, 80, 0.5f);
+    computeNormals(m);
+    const V3 pal[4] = {{.85f, .12f, .10f}, {.10f, .65f, .15f}, {.12f, .2f, .85f}, {.9f, .8f, .1f}};
+    const int S = 340;
+    Image im(S, S);
+    for (int y = 0; y < S; y++)
+        for (int x = 0; x < S; x++) {
+            double dx = x - S / 2 + .5, dy = y - S / 2 + .5;
+            V3 c = pal[(x / 20 + 2 * (y / 20)) % 4];
+            im.px[size_t(y) * S + size_t(x)] = {c.x, c.y, c.z, dx * dx + dy * dy < (S * .4) * (S * .4) ? 1.f : 0.f};
+        }
+    std::vector<ReferenceView> refs;
+    for (double az : {270., 0., 90., 180.}) {
+        ReferenceView r;
+        r.image = im;
+        r.azimuth = az;
+        refs.push_back(r);
+    }
+    ColorOptions o;
+    o.verbose = false;
+    o.fit.elastic = false;
+    std::vector<FitResult> fits;
+    SurfaceColor c;
+    c.build(m, refs, o, &fits);
+    std::printf("  %zu regions\n", c.regions().size());
+    CHECK(c.regions().size() > 300);
+    auto col = c.vertexColors();
+    for (auto& f : fits) {
+        double a = f.cam.azimuth * kPi / 180, err = 0, n = 0;
+        V3 dir{float(std::cos(a)), 0, float(-std::sin(a))};
+        for (size_t i = 0; i < m.pos.size(); i++) {
+            if (dot(m.nrm[i], dir) < 0.85f) continue;
+            V3 q = f.cam.project(m.pos[i]), e = col[i] - srgbToLinear(im.sample(q.x, q.y).xyz());
+            err += (std::fabs(e.x) + std::fabs(e.y) + std::fabs(e.z)) / 3;
+            n++;
+        }
+        std::printf("  azimuth %.0f: colour error %.3f\n", f.cam.azimuth, err / n);
+        CHECK(err / n < 0.12);
+    }
+}
+
 static void testRealModel(const std::string& glb, const std::string& png, double azimuth, double minIou) {
     Model in = loadGlb(glb);
     RepairReport r;
@@ -901,7 +1054,7 @@ int main(int argc, char** argv) {
     struct T { const char* name; void (*f)(); } tests[] = {{"math", testMath}, {"rasteriser", testRaster}, {"bvh", testBvh}, {"topology and glb", testTopologyAndGlb}, {"repair", testRepair}, {"simplification", testDecimate}, {"camera recovery", testCameraRecovery}, {"colour and baking", testColorAndBake}, {"two views", testTwoViews},
         {"parallel errors", testParallelErrors}, {"broken input", testBrokenInput}, {"many shells", testManyShells}, {"grid distance", testGridDistance}, {"reversed input", testReversedInput}, {"repeatable", testRepeatable}, {"any size", testAnySize},
         {"dense bake", testDenseBake}, {"materials, samples", testMaterialsAndSamples}, {"split and separate", testSplitAndSeparateParts}, {"view weight", testViewWeight}, {"mask needed", testMaskNeeded}, {"detail alignment", testDetailAlignment},
-        {"foreign glb", testForeignGlb}, {"locale and paths", testLocaleAndPaths}};
+        {"foreign glb", testForeignGlb}, {"locale and paths", testLocaleAndPaths}, {"deep tree", testDeepTree}, {"thread count", testThreadCountChanges}, {"seam lighting", testSeamLighting}, {"many regions", testManyRegions}};
     const char* only = argc > 2 && !std::strcmp(argv[1], "--only") ? argv[2] : nullptr;
     int part = 0, parts = 1, number = 0;
     if (argc > 2 && !std::strcmp(argv[1], "--part")) std::sscanf(argv[2], "%d/%d", &part, &parts);

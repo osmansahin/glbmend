@@ -15,7 +15,7 @@ No GPU, no Python and no external libraries are needed to build or run the tool.
 
 ## Build
 
-C++20 compiler and CMake 3.20 or newer.
+C++20 compiler and CMake 3.20 or newer. Tested with Visual Studio 2022 on Windows and GCC 14 on Debian 13; macOS has not been tried.
 
 ```
 cmake -S . -B build -DCMAKE_BUILD_TYPE=Release
@@ -29,11 +29,11 @@ ctest --test-dir build
 glbmend finish raw.glb out/name --ref front.png,270 --lod 150000,2048 --lod 20000,1024
 ```
 
-`--ref file,azimuth[,elevation[,weight]]` may be repeated for side and back views. The picture needs an alpha channel that masks the object; a photo with its background is refused. A weight sets the share of a view where several views see the same spot. The azimuth is approximate: 270 is the glTF front (+Z), 0 the +X side, 90 the back. If the picture looks down on the object, give the elevation as well and narrow the search, for example `--ref jug.png,270,15 --elevation-tolerance 2`.
+`--ref file,azimuth[,elevation[,weight]]` may be repeated for side and back views. The picture needs an alpha channel that masks the object; a photo with its background is refused. A weight sets the share of a view where several views see the same spot; 0 only finds its camera and ignores its colours. The azimuth is approximate: 270 is the glTF front (+Z), 0 the +X side, 90 the back. If the picture looks down on the object, give the elevation as well and narrow the search, for example `--ref jug.png,270,15 --elevation-tolerance 2`.
 
 | Command | Purpose |
 |---|---|
-| `finish in.glb prefix` | whole pipeline, writes `prefix-150k.glb` for every `--lod` and `prefix-report.json`; levels with equal triangle counts are named `prefix-20k-2048.glb` |
+| `finish in.glb prefix` | whole pipeline, writes one file such as `prefix-150k.glb` for every `--lod triangles,texture` (`150000` and `150k` mean the same) and `prefix-report.json`; levels with equal triangle counts are named `prefix-20k-2048.glb` |
 | `repair in.glb out.glb` | only the surface; `--res 512 --hole 0.02 --flake 0.0085` |
 | `align model.glb ref.png` | only the camera; `--overlay file.png` shows the fit |
 | `color clean.glb out.glb` | vertex colours, for inspection |

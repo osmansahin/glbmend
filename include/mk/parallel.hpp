@@ -1,5 +1,6 @@
 // Minimal fork-join parallel loop with a global thread cap.
 #pragma once
+#include <algorithm>
 #include <atomic>
 #include <cstddef>
 #include <exception>
@@ -9,6 +10,7 @@
 
 namespace mk {
 
+// The cap may change between two calls; never size an array with it for a loop that follows.
 int threadCount();
 void setThreadCount(int n);
 // True while the calling thread is already a worker; nested loops then run serially.

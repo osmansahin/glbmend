@@ -1,6 +1,7 @@
 #include "mk/bvh.hpp"
 #include "mk/parallel.hpp"
 #include <algorithm>
+#include <atomic>
 #include <functional>
 
 namespace mk {
@@ -37,6 +38,7 @@ void Bvh::build(const Mesh& m) {
     size_t n = m.triangleCount();
     tris_.assign(n, {});
     nodes_.assign(std::max<size_t>(1, 2 * n), {});
+    depth_ = 0;
     if (!n) return;
     struct Ref { V3 lo, hi, c; uint32_t id; };
     std::vector<Ref> refs(n);
@@ -49,11 +51,16 @@ void Bvh::build(const Mesh& m) {
             refs[t].id = uint32_t(t);
         }
     });
-    struct Job { uint32_t node, b, e; };
+    struct Job { uint32_t node, b, e; int depth; };
+    // The cheapest cut may peel off a few triangles per level. From this depth on ranges are halved,
+    // which needs at most 30 more levels for 2^32 triangles in leaves of four.
+    constexpr int kHalveFrom = kMaxDepth - 32;
+    std::atomic<int> deepest{0};
     // Splits one range; returns false when it became a leaf. Layout: left child follows its
     // parent, right child starts after 2*leftCount-1 slots, so subtrees never collide.
     auto split = [&](Job j, Job& l, Job& r) {
         Node& nd = nodes_[j.node];
+        for (int d = deepest; d < j.depth && !deepest.compare_exchange_weak(d, j.depth);) {}
         V3 lo{1e30f, 1e30f, 1e30f}, hi = -lo, cl = lo, ch = hi;
         for (uint32_t i = j.b; i < j.e; i++) {
             lo = vmin(lo, refs[i].lo); hi = vmax(hi, refs[i].hi);
@@ -65,7 +72,9 @@ void Bvh::build(const Mesh& m) {
         int ax = ext.x > ext.y ? (ext.x > ext.z ? 0 : 2) : (ext.y > ext.z ? 1 : 2);
         if (cnt <= 4) { nd.a = j.b; nd.n = cnt; return false; }
         uint32_t mid = j.b + cnt / 2;
-        if (ext[ax] > 0) {
+        if (j.depth >= kHalveFrom) {
+            std::nth_element(refs.begin() + j.b, refs.begin() + mid, refs.begin() + j.e, [&](const Ref& p, const Ref& q) { return p.c[ax] != q.c[ax] ? p.c[ax] < q.c[ax] : p.id < q.id; });
+        } else if (ext[ax] > 0) {
             constexpr int B = 16;
             struct Bin { V3 lo{1e30f, 1e30f, 1e30f}, hi{-1e30f, -1e30f, -1e30f}; uint32_t n = 0; } bin[B];
             float s = B / ext[ax] * 0.9999f;
@@ -97,11 +106,11 @@ void Bvh::build(const Mesh& m) {
         }
         uint32_t right = j.node + 2 * (mid - j.b);
         nd.n = 0; nd.a = right;
-        l = {j.node + 1, j.b, mid};
-        r = {right, mid, j.e};
+        l = {j.node + 1, j.b, mid, j.depth + 1};
+        r = {right, mid, j.e, j.depth + 1};
         return true;
     };
-    std::vector<Job> jobs{{0, 0, uint32_t(n)}}, todo;
+    std::vector<Job> jobs{{0, 0, uint32_t(n), 1}};
     while (!jobs.empty() && jobs.size() < 64) {
         size_t big = 0;
         for (size_t i = 1; i < jobs.size(); i++)
@@ -122,6 +131,7 @@ void Bvh::build(const Mesh& m) {
             }
         }
     });
+    depth_ = deepest;
     parallelFor(n, 65536, [&](size_t b, size_t e, int) {
         for (size_t i = b; i < e; i++) {
             uint32_t t = refs[i].id;
@@ -142,7 +152,7 @@ ClosestHit Bvh::closest(V3 p, float maxDist) const {
     ClosestHit h;
     if (tris_.empty()) return h;
     h.dist2 = maxDist * maxDist;
-    struct E { uint32_t n; float d; } st[96];
+    struct E { uint32_t n; float d; } st[kMaxDepth + 1]; // one waiting sibling per level
     int sp = 0;
     st[sp++] = {0, boxDist2(p, nodes_[0].lo, nodes_[0].hi)};
     while (sp) {
@@ -187,7 +197,7 @@ template <bool Any, class Nodes, class Tris>
 static bool trace(const Nodes& nodes, const Tris& tris, V3 o, V3 d, float tmin, RayHit& h) {
     if (tris.empty()) return false;
     V3 inv = safeInv(d);
-    uint32_t st[96];
+    uint32_t st[Bvh::kMaxDepth + 1];
     int sp = 0;
     st[sp++] = 0;
     bool hit = false;

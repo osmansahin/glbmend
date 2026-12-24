@@ -584,7 +584,7 @@ FitResult fitCamera(const Mesh& full, const Image& ref, const FitOptions& opt) {
                     bool o = mm.outline[i], in = mm.inner[i];
                     if (!o && !in) continue;
                     V2 d = w.at(float(x) + 0.5f, float(y) + 0.5f);
-                    int px = int(std::lround(float(x) + d.x)), py = int(std::lround(float(y) + d.y)), bx, by;
+                    int px = int(std::lround(float(x) + d.x)), py = int(std::lround(float(y) + d.y)), bx = 0, by = 0;
                     if (!findEdge(o ? r2.outline : r2.inner, o ? refOutTan : refInTan, o ? outTan[i] : inTan[i], r2.w, r2.h, px, py, o ? rad : rad * 2 / 3, bx, by)) continue;
                     V2 v{float(bx - px), float(by - py)};
                     float wt = o ? 1.f : 0.7f;

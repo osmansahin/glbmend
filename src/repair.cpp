@@ -164,9 +164,10 @@ void fillPockets(const Grid& g, Bytes& inside) {
 size_t makeWellComposed(const Grid& g, Bytes& in) {
     size_t total = 0;
     for (int pass = 0; pass < 64; pass++) {
-        std::vector<std::vector<size_t>> bad(static_cast<size_t>(threadCount()));
+        constexpr size_t kSlab = 4;
+        std::vector<std::vector<size_t>> bad(size_t(g.nz) / kSlab + 1); // per slab: the thread count may change at any time
         size_t sy = size_t(g.nx), sz = sy * size_t(g.ny);
-        parallelFor(size_t(g.nz - 1), 4, [&](size_t b, size_t e, int w) {
+        parallelFor(size_t(g.nz - 1), kSlab, [&](size_t b, size_t e, int) {
             for (size_t z = b; z < e; z++)
                 for (size_t y = 0; y + 1 < size_t(g.ny); y++) {
                     size_t r = z * sz + y * sy;
@@ -184,7 +185,7 @@ size_t makeWellComposed(const Grid& g, Bytes& in) {
                             uint32_t pair = 1u << k | 1u << (7 - k);
                             amb |= m == pair || m == (255u ^ pair);
                         }
-                        if (amb) bad[size_t(w)].push_back(n);
+                        if (amb) bad[b / kSlab].push_back(n);
                     }
                 }
         });

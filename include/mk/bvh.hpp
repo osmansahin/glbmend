@@ -27,6 +27,9 @@ public:
     RayHit raycast(V3 o, V3 d, float tmin = 0, float tmax = 1e30f) const;
     bool occluded(V3 o, V3 d, float tmin, float tmax) const;
     bool empty() const { return tris_.empty(); }
+    // Levels of the tree. The traversal stacks have a fixed size, so `build` keeps every tree below the limit.
+    static constexpr int kMaxDepth = 80;
+    int depth() const { return depth_; }
 
 private:
     struct Node {
@@ -41,6 +44,7 @@ private:
     };
     std::vector<Node> nodes_;
     std::vector<Tri> tris_;
+    int depth_ = 0;
 };
 
 } // namespace mk

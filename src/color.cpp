@@ -6,6 +6,7 @@
 #include <functional>
 #include <map>
 #include <queue>
+#include <stdexcept>
 
 namespace mk {
 namespace {
@@ -77,21 +78,21 @@ Image softened(const Image& im, int r) {
 }
 
 // Label map smoothing: every pixel takes the most frequent label of a window.
-void modeFilter(std::vector<uint8_t>& lab, int w, int h, int r, int nl) {
-    std::vector<uint8_t> o = lab;
+void modeFilter(std::vector<RegionId>& lab, int w, int h, int r, int nl) {
+    std::vector<RegionId> o = lab;
     parallelFor(size_t(h), 16, [&](size_t yb, size_t ye, int) {
         std::vector<int> c(static_cast<size_t>(nl));
         for (int y = int(yb); y < int(ye); y++)
             for (int x = 0; x < w; x++) {
                 size_t i = size_t(y) * size_t(w) + size_t(x);
-                if (lab[i] == 255) continue;
+                if (lab[i] == kNoRegion) continue;
                 std::fill(c.begin(), c.end(), 0);
                 for (int j = std::max(0, y - r); j <= std::min(h - 1, y + r); j++)
                     for (int k = std::max(0, x - r); k <= std::min(w - 1, x + r); k++) {
-                        uint8_t l = lab[size_t(j) * size_t(w) + size_t(k)];
-                        if (l != 255) c[l]++;
+                        RegionId l = lab[size_t(j) * size_t(w) + size_t(k)];
+                        if (l != kNoRegion) c[l]++;
                     }
-                o[i] = uint8_t(std::max_element(c.begin(), c.end()) - c.begin());
+                o[i] = RegionId(std::max_element(c.begin(), c.end()) - c.begin());
             }
     });
     lab.swap(o);
@@ -187,6 +188,13 @@ void SurfaceColor::build(const Mesh& m, const std::vector<ReferenceView>& refs, 
     m_ = &m;
     opt_ = opt;
     views_.clear();
+    if (opt.regions < 1 || opt.regions > kMaxClusters) throw std::runtime_error("regions must be between 1 and " + std::to_string(kMaxClusters));
+    bool any = refs.empty();
+    for (auto& r : refs) {
+        if (!(r.weight >= 0 && r.weight < 1e30)) throw std::runtime_error("a view weight must be a finite number, 0 or more");
+        any |= r.weight > 0;
+    }
+    if (!any) throw std::runtime_error("at least one view needs a weight above 0");
     views_.resize(refs.size());
     const size_t nv = m.pos.size();
     Bounds bounds = boundsOf(m);
@@ -207,7 +215,8 @@ void SurfaceColor::build(const Mesh& m, const std::vector<ReferenceView>& refs, 
         vw.lin = im;
         std::vector<uint8_t> known(im.px.size());
         // Border pixels are blended with whatever was behind the object: peel two layers.
-        for (size_t i = 0; i < known.size(); i++) known[i] = im.px[i].w > 0.97f;
+        // A view of weight 0 has no usable pixel at all, so neither its colours nor its regions spread.
+        for (size_t i = 0; i < known.size(); i++) known[i] = vw.share > 0 && im.px[i].w > 0.97f;
         for (int it = 0; it < 2; it++) {
             std::vector<uint8_t> o = known;
             for (int y = 0; y < im.h; y++)
@@ -238,6 +247,7 @@ void SurfaceColor::build(const Mesh& m, const std::vector<ReferenceView>& refs, 
                 if (c) add.push_back({i, s / float(c)});
                 else next.push_back(i);
             }
+            if (add.empty()) break;
             for (auto& a : add) { vw.lin.px[a.first] = V4(a.second, 0); known[a.first] = 1; }
             front.swap(next);
         }
@@ -291,14 +301,14 @@ void SurfaceColor::build(const Mesh& m, const std::vector<ReferenceView>& refs, 
         const Image& sf = soft[vi];
         const int w = vw.lin.w, h = vw.lin.h;
         const size_t np = vw.lin.px.size(), W = size_t(w);
-        std::vector<uint8_t> cl(np, 255);
+        std::vector<RegionId> cl(np, kNoRegion);
         parallelFor(np, 65536, [&](size_t b, size_t e, int) {
             for (size_t i = b; i < e; i++) {
                 if (vw.lin.px[i].w < 0.5f || cen.empty()) continue;
                 V3 f = feature(sf.px[i].xyz());
                 size_t q = 0;
                 for (size_t k = 1; k < cen.size(); k++) if (length2(f - cen[k]) < length2(f - cen[q])) q = k;
-                cl[i] = uint8_t(q);
+                cl[i] = RegionId(q);
             }
         });
         for (int it = 0; it < 3; it++) modeFilter(cl, w, h, std::max(2, h / 300), nc);
@@ -309,7 +319,7 @@ void SurfaceColor::build(const Mesh& m, const std::vector<ReferenceView>& refs, 
         std::vector<V3> sum;
         std::vector<size_t> st;
         for (size_t i = 0; i < np; i++) {
-            if (cl[i] == 255 || comp[i] >= 0) continue;
+            if (cl[i] == kNoRegion || comp[i] >= 0) continue;
             int id = int(cc.size());
             cc.push_back(cl[i]);
             area.push_back(0);
@@ -423,30 +433,31 @@ void SurfaceColor::build(const Mesh& m, const std::vector<ReferenceView>& refs, 
             if (!any) break;
         }
         std::vector<int> id(par.size(), -1);
-        vw.lab.assign(np, 255);
+        vw.lab.assign(np, kNoRegion);
         vw.shade.assign(np, 0);
         for (size_t i = 0; i < np; i++) {
             if (comp[i] < 0) continue;
             int r = root(comp[i]);
             if (id[size_t(r)] < 0) {
-                if (area[size_t(r)] < 0.0004 * all) { id[size_t(r)] = 255; } // isolated speck
-                else if (regions_.size() < 250) {
+                if (area[size_t(r)] < 0.0004 * all) { id[size_t(r)] = kNoRegion; } // isolated speck
+                else {
+                    if (regions_.size() >= kNoRegion) throw std::runtime_error("the pictures have too many separate areas; use fewer or calmer pictures");
                     id[size_t(r)] = int(regions_.size());
                     regions_.push_back({});
                     partSum.push_back({0, 0, 0});
                     partAll.push_back({0, 0, 0});
                     partLit.push_back(0);
-                } else id[size_t(r)] = 255;
+                }
             }
-            vw.lab[i] = uint8_t(id[size_t(r)]);
+            vw.lab[i] = RegionId(id[size_t(r)]);
             vw.shade[i] = dark[size_t(comp[i])];
-            if (vw.lab[i] != 255) {
+            if (vw.lab[i] != kNoRegion) {
                 partAll[vw.lab[i]] += sf.px[i].xyz();
                 if (!vw.shade[i]) { partSum[vw.lab[i]] += sf.px[i].xyz(); partLit[vw.lab[i]]++; }
             }
         }
-        for (uint8_t l : vw.lab)
-            if (l != 255) { total++; regions_[l].imageShare++; }
+        for (RegionId l : vw.lab)
+            if (l != kNoRegion) { total++; regions_[l].imageShare++; }
     }
     if (regions_.empty()) { regions_.push_back({}); partSum.push_back({1, 1, 1}); partAll.push_back({1, 1, 1}); partLit.push_back(1); }
     const int nl = int(regions_.size());
@@ -476,12 +487,12 @@ void SurfaceColor::build(const Mesh& m, const std::vector<ReferenceView>& refs, 
     for (auto& vw : views_) {
         const size_t W = size_t(vw.lin.w);
         for (size_t i = W; i + W < vw.lab.size(); i++) {
-            uint8_t l = vw.lab[i];
-            if (l == 255) continue;
+            RegionId l = vw.lab[i];
+            if (l == kNoRegion) continue;
             int ml = regions_[l].material;
             for (size_t j : {i - 1, i + 1, i - W, i + W}) {
-                uint8_t o = vw.lab[j];
-                if (o == 255) { pSil[l]++; mSil[size_t(ml)]++; }
+                RegionId o = vw.lab[j];
+                if (o == kNoRegion) { pSil[l]++; mSil[size_t(ml)]++; }
                 else if (regions_[o].material != ml) { pBor[l]++; mBor[size_t(ml)]++; pMat[l][size_t(regions_[o].material)]++; }
             }
         }
@@ -499,17 +510,17 @@ void SurfaceColor::build(const Mesh& m, const std::vector<ReferenceView>& refs, 
         marking[size_t(l)] = per > 0 && (top / per > 0.75 || (r.imageShare < 0.004 && pBor[size_t(l)] > 0));
         if (marking[size_t(l)]) r.spreadCost = 12;
     }
-    auto major = [&](uint8_t l) { return l != 255 && !marking[l]; };
-    auto mat = [&](uint8_t l) { return regions_[l].material; };
-    auto differ = [&](uint8_t a, uint8_t b) { return major(a) && major(b) && mat(a) != mat(b); };
+    auto major = [&](RegionId l) { return l != kNoRegion && !marking[l]; };
+    auto mat = [&](RegionId l) { return regions_[l].material; };
+    auto differ = [&](RegionId a, RegionId b) { return major(a) && major(b) && mat(a) != mat(b); };
 
     // ---- visibility and confidence per view
-    std::vector<uint8_t> seed(nv, 255);      // region seen by the best view
+    std::vector<RegionId> seed(nv, kNoRegion);      // region seen by the best view
     std::vector<float> best(nv, 0);
-    std::vector<uint8_t> hint(nv, 255);      // same, also where the picture is less certain
+    std::vector<RegionId> hint(nv, kNoRegion);      // same, also where the picture is less certain
     std::vector<uint8_t> inShade(nv, 0);
     std::vector<int32_t> behind;             // materials expected on the hidden side
-    std::vector<std::vector<uint8_t>> pixelLabel(views_.size());
+    std::vector<std::vector<RegionId>> pixelLabel(views_.size());
     for (size_t k = 0; k < views_.size(); k++) {
         View& vw = views_[k];
         const FitCamera& c = vw.fit.cam;
@@ -543,19 +554,19 @@ void SurfaceColor::build(const Mesh& m, const std::vector<ReferenceView>& refs, 
         });
         // Distance of every picture pixel to a border between two major regions.
         vw.weight.assign(nv, 0);
-        pixelLabel[k].assign(nv, 255);
+        pixelLabel[k].assign(nv, kNoRegion);
         const int lb = std::max(3, H / 75);
         std::vector<uint8_t> nearBorder(vw.lab.size(), 0), borderDist(vw.lab.size(), 255);
         parallelFor(size_t(H), 8, [&](size_t yb, size_t ye, int) {
             for (int y = int(yb); y < int(ye); y++)
                 for (int x = 0; x < W; x++) {
                     size_t i = size_t(y) * size_t(W) + size_t(x);
-                    uint8_t l = vw.lab[i];
+                    RegionId l = vw.lab[i];
                     if (!major(l)) continue;
                     int d2 = lb * lb + 1;
                     for (int j = std::max(0, y - lb); j <= std::min(H - 1, y + lb); j++)
                         for (int q = std::max(0, x - lb); q <= std::min(W - 1, x + lb); q++) {
-                            uint8_t o = vw.lab[size_t(j) * size_t(W) + size_t(q)];
+                            RegionId o = vw.lab[size_t(j) * size_t(W) + size_t(q)];
                             if (o != l && differ(o, l)) d2 = std::min(d2, (j - y) * (j - y) + (q - x) * (q - x));
                         }
                     if (d2 > lb * lb) continue;
@@ -574,7 +585,7 @@ void SurfaceColor::build(const Mesh& m, const std::vector<ReferenceView>& refs, 
                     for (int j = std::max(0, y - r); j <= std::min(H - 1, y + r); j++)
                         for (int q = std::max(0, x - r); q <= std::min(W - 1, x + r); q++) {
                             size_t o = size_t(j) * size_t(W) + size_t(q);
-                            if (vw.lab[o] != 255 && mat(vw.lab[o]) == mat(vw.lab[i])) top = std::max<int>(top, borderDist[o]);
+                            if (vw.lab[o] != kNoRegion && mat(vw.lab[o]) == mat(vw.lab[i])) top = std::max<int>(top, borderDist[o]);
                         }
                     if (borderDist[i] * 5 >= top * 4) nearBorder[i] = 2;
                 }
@@ -590,7 +601,7 @@ void SurfaceColor::build(const Mesh& m, const std::vector<ReferenceView>& refs, 
                     int d2 = (eb + 1) * (eb + 1);
                     for (int j = std::max(0, y - eb); j <= std::min(H - 1, y + eb); j++)
                         for (int q = std::max(0, x - eb); q <= std::min(W - 1, x + eb); q++) {
-                            uint8_t o = vw.lab[size_t(j) * size_t(W) + size_t(q)];
+                            RegionId o = vw.lab[size_t(j) * size_t(W) + size_t(q)];
                             if (differ(o, vw.lab[i])) d2 = std::min(d2, (j - y) * (j - y) + (q - x) * (q - x));
                         }
                     trust[i] = smoothstep(0.3f, 1.f, std::sqrt(float(d2)) / float(eb + 1));
@@ -602,10 +613,10 @@ void SurfaceColor::build(const Mesh& m, const std::vector<ReferenceView>& refs, 
         for (int y = 0; y < H; y++)
             for (int x = 0; x < W;) {
                 size_t i = size_t(y) * size_t(W) + size_t(x);
-                if (vw.lab[i] == 255) { x++; continue; }
+                if (vw.lab[i] == kNoRegion) { x++; continue; }
                 int e2 = x;
-                while (e2 + 1 < W && vw.lab[i + size_t(e2 + 1 - x)] != 255) e2++;
-                uint8_t a = vw.lab[i + size_t(std::min(inset, (e2 - x) / 2))], b = vw.lab[i + size_t(e2 - x - std::min(inset, (e2 - x) / 2))];
+                while (e2 + 1 < W && vw.lab[i + size_t(e2 + 1 - x)] != kNoRegion) e2++;
+                RegionId a = vw.lab[i + size_t(std::min(inset, (e2 - x) / 2))], b = vw.lab[i + size_t(e2 - x - std::min(inset, (e2 - x) / 2))];
                 for (int q = x; q <= e2; q++) ends[i + size_t(q - x)] = mat(a) | mat(b) << 16;
                 x = e2 + 1;
             }
@@ -637,15 +648,15 @@ void SurfaceColor::build(const Mesh& m, const std::vector<ReferenceView>& refs, 
                 int px = int(std::floor(q.x + d.x)), py = int(std::floor(q.y + d.y));
                 if (px < 0 || py < 0 || px >= W || py >= H) continue;
                 size_t pi = size_t(py) * size_t(W) + size_t(px);
-                if (vw.lab[pi] == 255) w *= 0.15f; // outside the mask: extended colour only
+                if (vw.lab[pi] == kNoRegion) w *= 0.15f; // outside the mask: extended colour only
                 vw.weight[i] = vw.share > 0 ? w * trust[pi] : 0.f;
                 pixelLabel[k][i] = vw.lab[pi];
                 if (vw.shade[pi] == 2) vw.weight[i] = 0;
-                if (w > best[i] && vw.lab[pi] != 255) {
+                if (w > best[i] && vw.lab[pi] != kNoRegion) {
                     best[i] = w;
                     hint[i] = vw.lab[pi];
                     inShade[i] = vw.shade[pi];
-                    seed[i] = nearBorder[pi] == 1 || w < 0.35f || vw.shade[pi] == 2 ? 255 : vw.lab[pi];
+                    seed[i] = nearBorder[pi] == 1 || w < 0.35f || vw.shade[pi] == 2 ? kNoRegion : vw.lab[pi];
                 }
             }
         });
@@ -666,22 +677,22 @@ void SurfaceColor::build(const Mesh& m, const std::vector<ReferenceView>& refs, 
         });
         sn.swap(o);
     }
-    label_.assign(nv, 255);
+    label_.assign(nv, kNoRegion);
     {
-        struct Q { float d; uint32_t v; uint8_t l; bool operator<(const Q& o) const { return d > o.d; } };
+        struct Q { float d; uint32_t v; RegionId l; bool operator<(const Q& o) const { return d > o.d; } };
         std::priority_queue<Q> pq;
         std::vector<float> dist(nv, 1e30f);
         for (size_t i = 0; i < nv; i++)
-            if (seed[i] != 255) { dist[i] = 0; pq.push({0, uint32_t(i), seed[i]}); }
+            if (seed[i] != kNoRegion) { dist[i] = 0; pq.push({0, uint32_t(i), seed[i]}); }
         while (!pq.empty()) {
             Q q = pq.top();
             pq.pop();
-            if (label_[q.v] != 255) continue;
+            if (label_[q.v] != kNoRegion) continue;
             label_[q.v] = q.l;
             float unseenCost = float(regions_[q.l].spreadCost);
             for (uint32_t a = adj.start[q.v]; a < adj.start[q.v + 1]; a++) {
                 uint32_t o = adj.nbr[a];
-                if (label_[o] != 255) continue;
+                if (label_[o] != kNoRegion) continue;
                 V3 e = m.pos[o] - m.pos[q.v];
                 float len = length(e);
                 V3 dn = sn[o] - sn[q.v];
@@ -693,37 +704,37 @@ void SurfaceColor::build(const Mesh& m, const std::vector<ReferenceView>& refs, 
                     spread = unseenCost;
                     if (unseenCost > 1.2f && !behind.empty() && behind[o] >= 0 && (behind[o] & 0xffff) != mat(q.l) && (behind[o] >> 16) != mat(q.l)) spread *= 3;
                 }
-                float disagree = hint[o] != 255 && differ(hint[o], q.l) ? 5.f : 1.f;
+                float disagree = hint[o] != kNoRegion && differ(hint[o], q.l) ? 5.f : 1.f;
                 float c = len * spread * disagree * (1 + 3.f * valley + 0.05f * ridge);
                 if (q.d + c < dist[o]) { dist[o] = q.d + c; pq.push({dist[o], o, q.l}); }
             }
         }
         // Solids that no path reaches continue the nearest labelled surface.
-        if (std::find(label_.begin(), label_.end(), uint8_t(255)) != label_.end()) {
+        if (std::find(label_.begin(), label_.end(), RegionId(kNoRegion)) != label_.end()) {
             Mesh known;
             known.pos = m.pos;
             for (size_t t = 0; t < m.idx.size(); t += 3)
-                if (label_[m.idx[t]] != 255 && label_[m.idx[t + 1]] != 255 && label_[m.idx[t + 2]] != 255) known.idx.insert(known.idx.end(), {m.idx[t], m.idx[t + 1], m.idx[t + 2]});
+                if (label_[m.idx[t]] != kNoRegion && label_[m.idx[t + 1]] != kNoRegion && label_[m.idx[t + 2]] != kNoRegion) known.idx.insert(known.idx.end(), {m.idx[t], m.idx[t + 1], m.idx[t + 2]});
             Bvh near(known);
-            std::vector<uint8_t> o = label_;
+            std::vector<RegionId> o = label_;
             parallelFor(nv, 4096, [&](size_t b, size_t e, int) {
                 for (size_t i = b; i < e; i++) {
-                    if (label_[i] != 255) continue;
+                    if (label_[i] != kNoRegion) continue;
                     ClosestHit h = near.closest(m.pos[i]);
-                    o[i] = h.tri < 0 ? uint8_t(0) : label_[known.idx[size_t(h.tri) * 3 + (h.u > 0.5f ? 1 : h.v > 0.5f ? 2 : 0)]];
+                    o[i] = h.tri < 0 ? RegionId(0) : label_[known.idx[size_t(h.tri) * 3 + (h.u > 0.5f ? 1 : h.v > 0.5f ? 2 : 0)]];
                 }
             });
             label_.swap(o);
         }
         // Straighten ragged borders by a few rounds of majority voting.
         for (int it = 0; it < 25; it++) {
-            std::vector<uint8_t> o = label_;
+            std::vector<RegionId> o = label_;
             parallelFor(nv, 16384, [&](size_t b, size_t e, int) {
                 for (size_t i = b; i < e; i++) {
-                    uint8_t c[16];
+                    RegionId c[16];
                     int cnt[16], n = 0;
                     for (uint32_t a = adj.start[i]; a < adj.start[i + 1]; a++) {
-                        uint8_t l = label_[adj.nbr[a]];
+                        RegionId l = label_[adj.nbr[a]];
                         int k = 0;
                         while (k < n && c[k] != l) k++;
                         if (k == n) { if (n == 16) continue; c[n] = l; cnt[n++] = 0; }
@@ -744,8 +755,8 @@ void SurfaceColor::build(const Mesh& m, const std::vector<ReferenceView>& refs, 
     for (size_t k = 0; k < views_.size(); k++)
         parallelFor(nv, 16384, [&](size_t b, size_t e, int) {
             for (size_t i = b; i < e; i++) {
-                uint8_t p = pixelLabel[k][i];
-                if (p != 255 && differ(p, label_[i])) views_[k].weight[i] = 0;
+                RegionId p = pixelLabel[k][i];
+                if (p != kNoRegion && differ(p, label_[i])) views_[k].weight[i] = 0;
             }
         });
     // Soften the weights so that seams become gradients.
@@ -770,7 +781,7 @@ void SurfaceColor::build(const Mesh& m, const std::vector<ReferenceView>& refs, 
         const int nu = nl + 9;
         std::vector<double> x(size_t(nu), 0);
         std::vector<size_t> pick;
-        for (size_t i = 0; i < nv; i += 7) if (vw.weight[i] > 0.5f && pixelLabel[k][i] != 255) pick.push_back(i);
+        for (size_t i = 0; i < nv; i += 7) if (vw.weight[i] > 0.5f && pixelLabel[k][i] != kNoRegion) pick.push_back(i);
         if (pick.size() < size_t(nu) * 20) continue;
         std::vector<float> lum(pick.size());
         for (size_t s = 0; s < pick.size(); s++) {
@@ -832,15 +843,15 @@ void SurfaceColor::build(const Mesh& m, const std::vector<ReferenceView>& refs, 
                     for (int y = int(yb); y < int(ye); y++)
                         for (int x = 0; x < w; x++) {
                             size_t i = size_t(y) * size_t(w) + size_t(x);
-                            uint8_t l = vw.lab[i];
-                            if (l == 255) continue;
+                            RegionId l = vw.lab[i];
+                            if (l == kNoRegion) continue;
                             V3 s{0, 0, 0};
                             int c = 0;
                             for (int q = -R; q <= R; q++) {
                                 int a = ax ? x : x + q, b = ax ? y + q : y;
                                 if (a < 0 || b < 0 || a >= w || b >= h) continue;
                                 size_t o = size_t(b) * size_t(w) + size_t(a);
-                                if (vw.lab[o] == 255 || mat(vw.lab[o]) != mat(l)) continue;
+                                if (vw.lab[o] == kNoRegion || mat(vw.lab[o]) != mat(l)) continue;
                                 s += cur.px[o].xyz();
                                 c++;
                             }
@@ -864,7 +875,7 @@ void SurfaceColor::build(const Mesh& m, const std::vector<ReferenceView>& refs, 
             for (int y = 1; y < h; y++)
                 for (int x = 1; x < w; x++) {
                     size_t i = size_t(y) * size_t(w) + size_t(x);
-                    if (vw.lab[i] != 255 && !vw.shade[i] && mat(vw.lab[i]) == l) dp[i] = 1 + std::min({dp[i - 1], dp[i - size_t(w)], dp[i - size_t(w) - 1]});
+                    if (vw.lab[i] != kNoRegion && !vw.shade[i] && mat(vw.lab[i]) == l) dp[i] = 1 + std::min({dp[i - 1], dp[i - size_t(w)], dp[i - size_t(w) - 1]});
                 }
             int top = *std::max_element(dp.begin(), dp.end());
             if (std::min(top, h / 14) < h / 60) continue;
@@ -910,7 +921,7 @@ void SurfaceColor::build(const Mesh& m, const std::vector<ReferenceView>& refs, 
             const View& vw = views_[k];
             parallelFor(nv, 8192, [&](size_t b, size_t e, int) {
                 for (size_t i = b; i < e; i++) {
-                    if (vw.weight[i] <= 0.05f || pixelLabel[k][i] == 255 || inShade[i] || mat(pixelLabel[k][i]) != mat(label_[i])) continue;
+                    if (vw.weight[i] <= 0.05f || pixelLabel[k][i] == kNoRegion || inShade[i] || mat(pixelLabel[k][i]) != mat(label_[i])) continue;
                     V3 q = vw.fit.cam.project(m.pos[i]);
                     V2 d = vw.fit.warp.at(q.x, q.y);
                     V3 c = low[k].sample(q.x + d.x, q.y + d.y).xyz() / shading(vw, m.nrm[i], ao_[i]);
@@ -945,7 +956,7 @@ void SurfaceColor::build(const Mesh& m, const std::vector<ReferenceView>& refs, 
                 // Hardly seen region: average of its pixels.
                 V3 s{0, 0, 0};
                 size_t n = 0;
-                for (auto& vw : views_) for (size_t i = 0; i < vw.lab.size(); i++) if (vw.lab[i] != 255 && mat(vw.lab[i]) == l) { s += vw.lin.px[i].xyz(); n++; }
+                for (auto& vw : views_) for (size_t i = 0; i < vw.lab.size(); i++) if (vw.lab[i] != kNoRegion && mat(vw.lab[i]) == l) { s += vw.lin.px[i].xyz(); n++; }
                 if (n) c = s / float(n);
             }
             for (RegionInfo& r : regions_) if (r.material == l) r.color = c;
@@ -1039,7 +1050,7 @@ V3 SurfaceColor::evaluate(int tri, float u, float v) const {
     }
     return {saturate(c.x), saturate(c.y), saturate(c.z)};
 }
-uint8_t SurfaceColor::regionAt(int tri, float u, float v) const {
+RegionId SurfaceColor::regionAt(int tri, float u, float v) const {
     const uint32_t* q = &m_->idx[size_t(tri) * 3];
     float w0 = 1 - u - v;
     return label_[w0 >= u && w0 >= v ? q[0] : u >= v ? q[1] : q[2]];

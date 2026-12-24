@@ -5,6 +5,7 @@ usage: python tests/test_cli.py path/to/tool
 import json
 import math
 import os
+import shutil
 import struct
 import subprocess
 import sys
@@ -139,7 +140,7 @@ class Cli(unittest.TestCase):
 
     def test_scene_keeps_the_colours_of_every_material(self):
         glb(self.dir / "two.glb", [(*sphere(-0.55), 0), (*sphere(0.55), 1)], [(0.8, 0.02, 0.02), (0.02, 0.02, 0.8)])
-        code, out = self.run_tool("scene", "two.glb", "shot", "--width", 161, "--height", 91, "--ss", 1, "--rays", 8, "--still", 0, "--no-rug", 1)
+        code, out = self.run_tool("scene", "two.glb", "shot", "--width", 161, "--height", 91, "--ss", 1, "--rays", 8, "--still", 0, "--no-rug")
         self.assertEqual(code, 0, out)
         im = read_png(self.dir / "shot" / "frame_0000.png")
         px = [p for row in im for p in row]
@@ -151,6 +152,44 @@ class Cli(unittest.TestCase):
         self.assertEqual(code, 0, out)
         self.assertIn("not written", out)
         self.assertEqual(len(list((self.dir / "turn").glob("*.png"))), 5)
+
+    def test_switches_do_not_take_the_next_argument(self):
+        code, out = self.run_tool("repair", "--mark", "ball.glb", "o.glb", "--res", 64)
+        self.assertEqual(code, 0, out)
+        self.assertTrue((self.dir / "o.glb").exists())
+        code, out = self.run_tool("align", "--no-edges", "--no-elastic", "ball.glb", "ref.png")
+        self.assertEqual(code, 0, out)
+        code, out = self.run_tool("scene", "--no-rug", "ball.glb", "shot", "--width", 33, "--height", 33, "--ss", 1, "--rays", 4, "--still", 0)
+        self.assertEqual(code, 0, out)
+        code, out = self.run_tool("color", "--show-regions", "ball.glb", "c.glb", "--ref", "ref.png,270")
+        self.assertEqual(code, 0, out)
+
+    def test_numbers_are_read_completely(self):
+        for extra, text in ((["--lod", "15o00,128"], "15o00"), (["--res", "64x"], "64x"), (["--material", "1,2,3,0.5,0.1z"], "0.1z"), (["--regions", "0"], "--regions"), (["--regions", "70000"], "--regions"), (["--res", "nan"], "nan"), (["--res", ""], "--res")):
+            code, out = self.run_tool("finish", "ball.glb", "o/a", "--ref", "ref.png,270", *extra)
+            self.assertEqual(code, 1, (extra, out))
+            self.assertIn(text, out)
+            self.assertFalse((self.dir / "o" / "a-report.json").exists(), extra)
+        code, out = self.run_tool("finish", "ball.glb", "o/a", "--ref", "ref.png,27O")
+        self.assertEqual(code, 1, out)
+        self.assertIn("27O", out)
+
+    def test_triangle_counts_may_be_written_as_in_the_file_names(self):
+        code, out = self.run_tool("finish", "ball.glb", "o/a", "--ref", "ref.png,270", "--res", 96, "--lod", "2k,128")
+        self.assertEqual(code, 0, out)
+        report = json.loads((self.dir / "o" / "a-report.json").read_text("utf-8"))
+        self.assertEqual(report["outputs"][0]["file"], "a-2k.glb")
+        self.assertGreater(report["outputs"][0]["triangles"], 1500)
+
+    @unittest.skipUnless(shutil.which("ffmpeg"), "needs ffmpeg")
+    def test_video_goes_next_to_a_folder_with_shell_characters(self):
+        names = ["turn%OS%x", "a & b ^ (1)", "çıktı $HOME"] + ([] if os.name == "nt" else ['q"uote`id`', "$(id)"])
+        for name in names:
+            code, out = self.run_tool("scene", "ball.glb", name, "--width", 65, "--height", 41, "--ss", 1, "--rays", 4, "--seconds", 1, "--fps", 5, "--ffmpeg", shutil.which("ffmpeg"))
+            self.assertEqual(code, 0, out)
+            self.assertNotIn("not written", out)
+            self.assertGreater((self.dir / (name + ".mp4")).stat().st_size, 500, name)
+        self.assertEqual(sorted(p.name for p in self.dir.glob("*.mp4")), sorted(n + ".mp4" for n in names))
 
 
 if __name__ == "__main__":

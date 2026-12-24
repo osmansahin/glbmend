@@ -5,8 +5,12 @@
  *    mk_last_error() describes the last failure of the calling thread.
  *  - Handles are opaque and owned by the caller: release them with the matching *_free.
  *  - Arrays passed in are copied. Pointers returned by getters stay valid until the handle is freed.
- *  - Option structs start with `struct_size`; fill them with the *_defaults functions. New fields
- *    are only ever appended, so older callers keep working.
+ *  - Structs that start with `struct_size` may grow: new fields are only ever appended. The caller
+ *    passes the size it was compiled with, to the *_defaults functions as an argument and in
+ *    mk_repair_report by setting struct_size. Nothing past that size is read or written, and fields
+ *    that the caller does not know keep their defaults, so older callers keep working.
+ *  - Every other change of a struct (mk_view and mk_camera have no size) or of a function raises
+ *    MK_ABI_VERSION. Compare it with mk_abi_version() when the library is loaded at run time.
  *  - Paths are UTF-8 on every system, Windows included.
  *  - Geometry is glTF: right handed, +Y up, counter-clockwise front faces. Vertex colours are linear RGB.
  *  - Azimuth is given in degrees in the Z-up convention of 3D editors: 270 looks at glTF +Z, 0 from +X.
@@ -29,7 +33,7 @@
 extern "C" {
 #endif
 
-#define MK_ABI_VERSION 1
+#define MK_ABI_VERSION 2
 
 typedef enum mk_status { MK_OK = 0, MK_ERROR = 1, MK_BAD_ARGUMENT = 2 } mk_status;
 
@@ -46,7 +50,7 @@ typedef struct mk_repair_options {
 } mk_repair_options;
 
 typedef struct mk_repair_report {
-    uint32_t struct_size;
+    uint32_t struct_size; /* set to sizeof(mk_repair_report) before the call */
     int32_t watertight;
     int64_t triangles, components, open_edges, nonmanifold_edges;
     double deviation_p99, deviation_max; /* output to input, fraction of the longest side */
@@ -58,7 +62,8 @@ typedef struct mk_view {
     const uint8_t* rgba; /* 8 bit sRGB, straight alpha = object mask (transparent around the object), top row first */
     int32_t width, height;
     double azimuth, elevation; /* approximate direction in degrees */
-    double weight;             /* 1 = normal; share against other views that see the same spot */
+    double weight;             /* share against other views that see the same spot: 1 = normal, 0 = only find
+                                  the camera of this picture and ignore its colours; never negative */
 } mk_view;
 
 typedef struct mk_camera {
@@ -83,6 +88,7 @@ typedef struct mk_bake_options {
     int64_t triangles;
     int32_t texture_size;
     float roughness, metallic;
+    int32_t reserved; /* 0; fills the padding, so that a later field changes the size */
 } mk_bake_options;
 
 MK_API int mk_abi_version(void);
@@ -101,21 +107,21 @@ MK_API const uint32_t* mk_mesh_faces(const mk_mesh* m);   /* 3 per triangle */
 MK_API void mk_mesh_free(mk_mesh* m);
 
 /* repair */
-MK_API void mk_repair_defaults(mk_repair_options* o);
+MK_API void mk_repair_defaults(mk_repair_options* o, size_t struct_size); /* sizeof *o, also below */
 MK_API mk_status mk_repair(const mk_mesh* in, const mk_repair_options* o, mk_mesh** out, mk_repair_report* report);
 
 /* camera of one picture */
 MK_API mk_status mk_align_camera(const mk_mesh* m, const mk_view* view, mk_camera* out);
 
 /* colour from one or more pictures; the mesh is copied into the colour object */
-MK_API void mk_color_defaults(mk_color_options* o);
+MK_API void mk_color_defaults(mk_color_options* o, size_t struct_size);
 MK_API mk_status mk_project_color(const mk_mesh* m, const mk_view* views, size_t count, const mk_color_options* o, mk_color** out);
 MK_API mk_status mk_color_camera(const mk_color* c, size_t view, mk_camera* out);
 MK_API mk_status mk_color_vertices(const mk_color* c, float* rgb_out, size_t vertices); /* linear, 3 per vertex */
 MK_API void mk_color_free(mk_color* c);
 
 /* bake and export */
-MK_API void mk_bake_defaults(mk_bake_options* o);
+MK_API void mk_bake_defaults(mk_bake_options* o, size_t struct_size);
 MK_API mk_status mk_bake(const mk_color* c, const mk_bake_options* o, mk_model** out);
 MK_API size_t mk_model_vertex_count(const mk_model* m);
 MK_API size_t mk_model_triangle_count(const mk_model* m);

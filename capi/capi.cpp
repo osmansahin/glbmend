@@ -4,7 +4,9 @@
 #include "mk/glb.hpp"
 #include "mk/parallel.hpp"
 #include "mk/repair.hpp"
+#include <algorithm>
 #include <cmath>
+#include <cstring>
 #include <memory>
 #include <stdexcept>
 #include <string>
@@ -53,6 +55,22 @@ void fill(mk_camera* o, const mk::FitResult& f) {
     *o = {c.azimuth, c.elevation, c.roll, c.distance, c.scale, c.cx, c.cy, {c.target.x, c.target.y, c.target.z}, c.fovDegrees(), f.report.iouBefore, f.report.iouCamera, f.report.iouAfter};
 }
 
+// Structs of callers that were compiled with fewer or more fields: only the common part is copied.
+template <class T> void giveSized(T* to, size_t size, T v) {
+    if (!to || size < sizeof(uint32_t)) return;
+    size = std::min(size, sizeof(T));
+    v.struct_size = uint32_t(size);
+    std::memcpy(to, &v, size);
+}
+template <class T> T takeSized(const T* from, void (*defaults)(T*, size_t), const char* problem) {
+    T v;
+    defaults(&v, sizeof v);
+    if (!from) return v;
+    need(from->struct_size > sizeof(uint32_t), problem);
+    std::memcpy(&v, from, std::min<size_t>(from->struct_size, sizeof v));
+    return v;
+}
+
 const mk::Image* texture(const mk_model* m, int which) {
     const mk::Material& t = m->m.material;
     return which == 0 ? &t.baseColorTex : which == 1 ? &t.normalTex : which == 2 ? &t.metallicRoughnessTex : nullptr;
@@ -95,31 +113,29 @@ const float* mk_mesh_normals(const mk_mesh* m) { return m && !m->m.nrm.empty() ?
 const uint32_t* mk_mesh_faces(const mk_mesh* m) { return m ? m->m.idx.data() : nullptr; }
 void mk_mesh_free(mk_mesh* m) { delete m; }
 
-void mk_repair_defaults(mk_repair_options* o) {
-    if (!o) return;
+void mk_repair_defaults(mk_repair_options* o, size_t size) {
     mk::RepairOptions d;
-    *o = {sizeof(mk_repair_options), d.resolution, d.holeRadius, d.flakeThickness, d.minComponent};
+    giveSized(o, size, {0, d.resolution, d.holeRadius, d.flakeThickness, d.minComponent});
 }
 mk_status mk_repair(const mk_mesh* in, const mk_repair_options* o, mk_mesh** out, mk_repair_report* rep) {
     return guard([&] {
         need(in && out, "missing argument");
         mk::RepairOptions r;
         r.verbose = false;
-        if (o) {
-            need(o->struct_size >= sizeof(mk_repair_options), "struct_size not set; call mk_repair_defaults first");
-            need(o->resolution >= 16 && o->resolution <= 2048, "resolution must be between 16 and 2048");
-            r.resolution = o->resolution;
-            need(o->hole_radius >= 0 && o->hole_radius <= 0.5 && o->flake_thickness >= 0 && o->flake_thickness <= 0.5, "hole_radius and flake_thickness must be between 0 and 0.5");
-            r.holeRadius = o->hole_radius;
-            r.flakeThickness = o->flake_thickness;
-            r.minComponent = o->min_component;
-        }
+        const mk_repair_options u = takeSized(o, mk_repair_defaults, "struct_size not set; call mk_repair_defaults first");
+        need(!rep || rep->struct_size > sizeof(uint32_t), "struct_size of the report not set");
+        need(u.resolution >= 16 && u.resolution <= 2048, "resolution must be between 16 and 2048");
+        need(u.hole_radius >= 0 && u.hole_radius <= 0.5 && u.flake_thickness >= 0 && u.flake_thickness <= 0.5, "hole_radius and flake_thickness must be between 0 and 0.5");
+        r.resolution = u.resolution;
+        r.holeRadius = u.hole_radius;
+        r.flakeThickness = u.flake_thickness;
+        r.minComponent = u.min_component;
         mk::RepairReport q;
         auto m = std::make_unique<mk_mesh>();
         m->m = mk::repairMesh(in->m, r, &q);
         if (rep) {
             const mk::Topology& t = q.after;
-            *rep = {sizeof(mk_repair_report), t.watertight(), int64_t(t.triangles), int64_t(t.components), int64_t(t.boundaryEdges), int64_t(t.nonManifoldEdges), q.devP99, q.devMax, q.covP95, q.covP99, q.seconds};
+            giveSized(rep, rep->struct_size, {0, t.watertight(), int64_t(t.triangles), int64_t(t.components), int64_t(t.boundaryEdges), int64_t(t.nonManifoldEdges), q.devP99, q.devMax, q.covP95, q.covP99, q.seconds});
         }
         *out = m.release();
     });
@@ -136,30 +152,28 @@ mk_status mk_align_camera(const mk_mesh* m, const mk_view* v, mk_camera* out) {
     });
 }
 
-void mk_color_defaults(mk_color_options* o) {
-    if (!o) return;
+void mk_color_defaults(mk_color_options* o, size_t size) {
     mk::ColorOptions d;
-    *o = {sizeof(mk_color_options), d.delight, d.detail, d.fit.azimuthTolerance, d.fit.elevationTolerance};
+    giveSized(o, size, {0, d.delight, d.detail, d.fit.azimuthTolerance, d.fit.elevationTolerance});
 }
 mk_status mk_project_color(const mk_mesh* m, const mk_view* v, size_t n, const mk_color_options* o, mk_color** out) {
     return guard([&] {
         need(m && v && n && out, "missing argument");
         mk::ColorOptions c;
         c.verbose = false;
-        if (o) {
-            need(o->struct_size >= sizeof(mk_color_options), "struct_size not set; call mk_color_defaults first");
-            c.delight = o->delight;
-            c.detail = o->detail;
-            c.fit.azimuthTolerance = o->azimuth_tolerance;
-            c.fit.elevationTolerance = o->elevation_tolerance;
-        }
+        const mk_color_options u = takeSized(o, mk_color_defaults, "struct_size not set; call mk_color_defaults first");
+        c.delight = u.delight;
+        c.detail = u.detail;
+        c.fit.azimuthTolerance = u.azimuth_tolerance;
+        c.fit.elevationTolerance = u.elevation_tolerance;
         std::vector<mk::ReferenceView> views;
         for (size_t i = 0; i < n; i++) {
             mk::ReferenceView r;
             r.image = toImage(v[i]);
             r.azimuth = v[i].azimuth;
             r.elevation = v[i].elevation;
-            r.weight = v[i].weight > 0 ? v[i].weight : 1;
+            need(v[i].weight >= 0 && v[i].weight < 1e30, "a view weight must be a finite number, 0 or more");
+            r.weight = v[i].weight;
             views.push_back(std::move(r));
         }
         auto r = std::make_unique<mk_color>();
@@ -185,24 +199,21 @@ mk_status mk_color_vertices(const mk_color* c, float* rgb, size_t nv) {
 }
 void mk_color_free(mk_color* c) { delete c; }
 
-void mk_bake_defaults(mk_bake_options* o) {
-    if (!o) return;
+void mk_bake_defaults(mk_bake_options* o, size_t size) {
     mk::BakeOptions d;
-    *o = {sizeof(mk_bake_options), int64_t(d.triangles), d.texture, d.roughness, d.metallic};
+    giveSized(o, size, {0, int64_t(d.triangles), d.texture, d.roughness, d.metallic, 0});
 }
 mk_status mk_bake(const mk_color* c, const mk_bake_options* o, mk_model** out) {
     return guard([&] {
         need(c && out, "missing argument");
         mk::BakeOptions b;
         b.verbose = false;
-        if (o) {
-            need(o->struct_size >= sizeof(mk_bake_options), "struct_size not set; call mk_bake_defaults first");
-            need(o->triangles >= 4 && o->texture_size >= 16 && o->texture_size <= 8192, "bake options out of range");
-            b.triangles = size_t(o->triangles);
-            b.texture = o->texture_size;
-            b.roughness = o->roughness;
-            b.metallic = o->metallic;
-        }
+        const mk_bake_options u = takeSized(o, mk_bake_defaults, "struct_size not set; call mk_bake_defaults first");
+        need(u.triangles >= 4 && u.texture_size >= 16 && u.texture_size <= 8192, "bake options out of range");
+        b.triangles = size_t(u.triangles);
+        b.texture = u.texture_size;
+        b.roughness = u.roughness;
+        b.metallic = u.metallic;
         auto r = std::make_unique<mk_model>();
         r->m = mk::bakeModel(c->mesh, &c->color, b);
         *out = r.release();

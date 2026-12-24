@@ -8,15 +8,19 @@
 
 namespace mk {
 
+using RegionId = uint16_t;
+constexpr RegionId kNoRegion = 0xFFFF;
+constexpr int kMaxClusters = 1024; // more colours than a person tells apart in one picture
+
 struct ReferenceView {
     Image image;             // RGBA, sRGB encoded, alpha is the object mask
     double azimuth = 270;    // approximate
     double elevation = 0;
-    double weight = 1;       // share against other views that see the same spot; 0 ignores the colours
+    double weight = 1;       // share against other views that see the same spot; 0 only fits the camera and ignores the colours
 };
 
 struct ColorOptions {
-    int regions = 8;          // clusters before merging similar ones
+    int regions = 8;          // clusters before merging similar ones, 1..kMaxClusters
     double mergeDistance = 10; // CIELAB distance (reduced lightness weight) below which clusters merge
     double delight = 0.75;    // 0..1 strength of shading removal
     double detail = 1.0;      // strength of synthesised fine detail in unseen areas
@@ -42,7 +46,7 @@ public:
     V3 evaluate(int tri, float u, float v) const;
     int materialCount() const { return materials_; }
     int detailSize(int material) const { return detail_[size_t(material)].n; } // pixels, 0: no pattern found
-    uint8_t regionAt(int tri, float u, float v) const;
+    RegionId regionAt(int tri, float u, float v) const;
     float occlusionAt(int tri, float u, float v) const;
     double seenShare() const { return seen_; }
     const std::vector<RegionInfo>& regions() const { return regions_; }
@@ -54,7 +58,7 @@ private:
     struct View {
         FitResult fit;
         Image lin;                 // linear colour, extended beyond the mask
-        std::vector<uint8_t> lab;  // region per pixel
+        std::vector<RegionId> lab; // region per pixel
         std::vector<uint8_t> shade; // 1 where the pixel belongs to a dark, shadowed part
         std::array<float, 10> sh{}; // log shading: 9 harmonics (first unused) and occlusion
         std::vector<float> weight; // per vertex, 0..1: how well this view shows the vertex
@@ -71,7 +75,7 @@ private:
     const Mesh* m_ = nullptr;
     ColorOptions opt_;
     std::vector<View> views_;
-    std::vector<uint8_t> label_;
+    std::vector<RegionId> label_;
     std::vector<V3> fill_;
     std::vector<float> ao_;
     std::vector<RegionInfo> regions_;

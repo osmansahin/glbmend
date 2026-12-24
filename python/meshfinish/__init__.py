@@ -15,7 +15,7 @@ import numpy as np
 
 __all__ = ["Camera", "Model", "RepairReport", "View", "align_camera", "finish", "project_color", "repair", "set_threads"]
 
-_ABI = 1
+_ABI = 2
 
 
 def _library_path() -> str:
@@ -52,7 +52,7 @@ class _ColorOptions(C.Structure):
 
 
 class _BakeOptions(C.Structure):
-    _fields_ = [("struct_size", C.c_uint32), ("triangles", C.c_int64), ("texture_size", C.c_int32), ("roughness", C.c_float), ("metallic", C.c_float)]
+    _fields_ = [("struct_size", C.c_uint32), ("triangles", C.c_int64), ("texture_size", C.c_int32), ("roughness", C.c_float), ("metallic", C.c_float), ("reserved", C.c_int32)]
 
 
 def _bind(name, res, *args):
@@ -70,15 +70,15 @@ _mesh_create = _bind("mk_mesh_create", _I, _P, _S, _P, _S, C.POINTER(_P))
 _mesh_nv, _mesh_nt = _bind("mk_mesh_vertex_count", _S, _P), _bind("mk_mesh_triangle_count", _S, _P)
 _mesh_pos, _mesh_faces = _bind("mk_mesh_positions", _FP, _P), _bind("mk_mesh_faces", _UP, _P)
 _mesh_free = _bind("mk_mesh_free", None, _P)
-_repair_defaults = _bind("mk_repair_defaults", None, C.POINTER(_RepairOptions))
+_repair_defaults = _bind("mk_repair_defaults", None, C.POINTER(_RepairOptions), _S)
 _repair = _bind("mk_repair", _I, _P, C.POINTER(_RepairOptions), C.POINTER(_P), C.POINTER(RepairReport))
 _align = _bind("mk_align_camera", _I, _P, C.POINTER(_View), C.POINTER(Camera))
-_color_defaults = _bind("mk_color_defaults", None, C.POINTER(_ColorOptions))
+_color_defaults = _bind("mk_color_defaults", None, C.POINTER(_ColorOptions), _S)
 _project = _bind("mk_project_color", _I, _P, C.POINTER(_View), _S, C.POINTER(_ColorOptions), C.POINTER(_P))
 _color_camera = _bind("mk_color_camera", _I, _P, _S, C.POINTER(Camera))
 _color_vertices = _bind("mk_color_vertices", _I, _P, _P, _S)
 _color_free = _bind("mk_color_free", None, _P)
-_bake_defaults = _bind("mk_bake_defaults", None, C.POINTER(_BakeOptions))
+_bake_defaults = _bind("mk_bake_defaults", None, C.POINTER(_BakeOptions), _S)
 _bake = _bind("mk_bake", _I, _P, C.POINTER(_BakeOptions), C.POINTER(_P))
 _model_nv, _model_nt = _bind("mk_model_vertex_count", _S, _P), _bind("mk_model_triangle_count", _S, _P)
 _model_pos, _model_nrm, _model_uv = (_bind(n, _FP, _P) for n in ("mk_model_positions", "mk_model_normals", "mk_model_uvs"))
@@ -124,7 +124,10 @@ def _mesh(vertices, faces) -> _Handle:
 
 @dataclass
 class View:
-    """RGBA picture (uint8, alpha masks the object) and its approximate direction in degrees."""
+    """RGBA picture (uint8, alpha masks the object) and its approximate direction in degrees.
+
+    `weight` is the share against other views that see the same spot; 0 ignores the colours.
+    """
 
     image: np.ndarray
     azimuth: float = 270.0
@@ -161,8 +164,8 @@ def set_threads(n: int) -> None:
 
 def repair(vertices, faces, **options):
     """Returns (vertices, faces, report) of one closed surface."""
-    m, o, out, rep = _mesh(vertices, faces), _RepairOptions(), _P(), RepairReport()
-    _repair_defaults(C.byref(o))
+    m, o, out, rep = _mesh(vertices, faces), _RepairOptions(), _P(), RepairReport(struct_size=C.sizeof(RepairReport))
+    _repair_defaults(C.byref(o), C.sizeof(o))
     _apply(o, options)
     _check(_repair(m.ptr, C.byref(o), C.byref(out), C.byref(rep)))
     r = _Handle(out, _mesh_free)
@@ -178,7 +181,7 @@ def align_camera(vertices, faces, view: View) -> Camera:
 
 
 def _apply(struct, options):
-    names = {f[0] for f in struct._fields_} - {"struct_size"}
+    names = {f[0] for f in struct._fields_} - {"struct_size", "reserved"}
     for k, v in options.items():
         if k not in names:
             raise TypeError(f"unknown option {k!r}; expected one of {sorted(names)}")
@@ -189,7 +192,7 @@ def _project_handle(mesh: _Handle, views, options) -> _Handle:
     pairs = [v._native() for v in views]
     arr = (_View * len(pairs))(*[p[0] for p in pairs])
     o, out = _ColorOptions(), _P()
-    _color_defaults(C.byref(o))
+    _color_defaults(C.byref(o), C.sizeof(o))
     _apply(o, options)
     _check(_project(mesh.ptr, arr, len(pairs), C.byref(o), C.byref(out)))
     return _Handle(out, _color_free)
@@ -210,7 +213,7 @@ def finish(vertices, faces, views, *, repair_options=None, color_options=None, a
         vertices, faces, rep = repair(vertices, faces, **(repair_options or {}))
     c = _project_handle(_mesh(vertices, faces), views, color_options or {})
     o, out = _BakeOptions(), _P()
-    _bake_defaults(C.byref(o))
+    _bake_defaults(C.byref(o), C.sizeof(o))
     _apply(o, bake_options)
     _check(_bake(c.ptr, C.byref(o), C.byref(out)))
     m = _Handle(out, _model_free)

@@ -59,6 +59,47 @@ class Pipeline(unittest.TestCase):
             doc = json.loads(data[20:20 + struct.unpack("<I", data[12:16])[0]])
             self.assertEqual(len(doc["accessors"][0]["min"]), 3)
 
+    def test_view_weight_zero_only_places_the_camera(self):
+        v, f = sphere()
+        blue = picture().copy()
+        blue[..., :3] = (20, 60, 200)
+        red = picture().copy()
+        red[..., :3] = (200, 40, 30)
+        side = np.asarray(v)[:, 0] > 0.42
+        mean = lambda w: mf.project_color(v, f, [mf.View(red, azimuth=270), mf.View(blue, azimuth=0, weight=w)])[side].mean(0)
+        self.assertGreater(mean(1)[2], 0.3)
+        self.assertGreater(mean(0)[0], mean(0)[2] * 2)
+        for w in (-1, float("nan")):
+            with self.assertRaises(ValueError):
+                mean(w)
+
+    def test_callers_with_an_older_or_newer_struct(self):
+        import ctypes as C
+        lib, v, f = C.CDLL(mf._library_path()), *sphere()  # without the prototypes of the package
+        m = mf._mesh(v, f)
+        # Older: the struct ends after `resolution`. What follows belongs to the caller.
+        old = (C.c_uint32 * 6)(*[0xABABABAB] * 6)
+        lib.mk_repair_defaults(old, C.c_size_t(8))
+        self.assertEqual((old[0], old[2], old[5]), (8, 0xABABABAB, 0xABABABAB))
+        self.assertGreater(old[1], 16)
+        old[1] = 64
+        report = (C.c_uint32 * 40)(*[0xABABABAB] * 40)
+        report[0] = 16
+        out = C.c_void_p()
+        self.assertEqual(lib.mk_repair(m.ptr, old, C.byref(out), report), 0, mf._last_error())
+        self.assertEqual((report[0], report[1], report[4]), (16, 1, 0xABABABAB))
+        self.assertGreater(report[2], 100)
+        lib.mk_mesh_free(out)
+        # Newer: unknown fields at the end are left alone.
+        new = (C.c_uint32 * 16)(*[7] * 16)
+        lib.mk_repair_defaults(new, C.c_size_t(64))
+        self.assertEqual(new[0], C.sizeof(mf._RepairOptions))
+        self.assertEqual(new[15], 7)
+        # Forgotten size.
+        none = (C.c_uint32 * 16)()
+        self.assertEqual(lib.mk_repair(m.ptr, none, C.byref(out), None), 2)
+        self.assertIn(b"struct_size", mf._last_error())
+
 
 if __name__ == "__main__":
     unittest.main()

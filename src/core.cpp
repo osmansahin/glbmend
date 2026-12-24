@@ -17,10 +17,10 @@
 namespace mk {
 
 // ---------------------------------------------------------------- threads
-static int g_threads = 0;
+static std::atomic<int> g_threads{0};
 int threadCount() {
-    if (g_threads <= 0) g_threads = std::max(1, std::min(6, int(std::thread::hardware_concurrency())));
-    return g_threads;
+    int n = g_threads;
+    return n > 0 ? n : std::max(1, std::min(6, int(std::thread::hardware_concurrency())));
 }
 void setThreadCount(int n) { g_threads = std::max(1, n); }
 bool& insideParallel() {

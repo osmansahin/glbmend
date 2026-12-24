@@ -12,6 +12,7 @@
 #include <cstdio>
 #include <functional>
 #include <map>
+#include <set>
 #include <sstream>
 #include <stdexcept>
 #ifdef _WIN32
@@ -46,6 +47,19 @@ static std::string fromWide(const wchar_t* w) {
 }
 #endif
 
+// Throws unless all of `s` is one number. `what` names the option in the message.
+static double number(const std::string& what, const std::string& s) {
+    size_t used = 0;
+    double v = 0;
+    try { v = std::stod(s, &used); } catch (const std::exception&) { used = 0; }
+    if (!used || used != s.size() || !std::isfinite(v)) throw std::runtime_error(what + ": '" + s + "' is not a number");
+    return v;
+}
+static int whole(const std::string& what, double v) {
+    if (!(std::fabs(v) <= 2147483647.0)) throw std::runtime_error(what + " is out of range");
+    return int(v);
+}
+
 struct Args {
     std::vector<std::string> pos;
     std::multimap<std::string, std::string> opt;
@@ -54,7 +68,8 @@ struct Args {
         auto it = opt.find(k);
         return it == opt.end() ? d : it->second;
     }
-    double num(const std::string& k, double d) const { return has(k) ? std::stod(str(k)) : d; }
+    double num(const std::string& k, double d) const { return has(k) ? number("--" + k, str(k)) : d; }
+    int integer(const std::string& k, int d) const { return whole("--" + k, num(k, d)); }
     std::vector<std::string> all(const std::string& k) const {
         std::vector<std::string> r;
         auto q = opt.equal_range(k);
@@ -62,11 +77,11 @@ struct Args {
         return r;
     }
 };
-static std::vector<double> numbers(const std::string& s) {
+static std::vector<double> numbers(const std::string& what, const std::string& s) {
     std::vector<double> r;
     std::stringstream ss(s);
     std::string t;
-    while (std::getline(ss, t, ',')) r.push_back(std::stod(t));
+    while (std::getline(ss, t, ',')) r.push_back(number(what, t));
     return r;
 }
 
@@ -90,15 +105,15 @@ static int cmdPanel(const Args& a) {
     if (m.mesh.nrm.empty()) computeNormals(m.mesh);
     double f = a.num("front", 270);
     ViewOptions o;
-    o.w = o.h = int(a.num("size", 640));
+    o.w = o.h = a.integer("size", 640);
     std::string sh = a.str("shade", "lit");
     o.shade = sh == "clay" ? Shade::Clay : sh == "albedo" ? Shade::Albedo : sh == "normal" ? Shade::Normal : Shade::Lit;
     std::vector<std::vector<double>> views;
-    for (auto& s : a.all("view")) views.push_back(numbers(s));
+    for (auto& s : a.all("view")) views.push_back(numbers("--view", s));
     if (views.empty()) views = {{f, 0, .5, .5, 1.08}, {f + 90, 0, .5, .5, 1.08}, {f + 180, 0, .5, .5, 1.08}, {f - 90, 0, .5, .5, 1.08}};
     Bounds b = boundsOf(m.mesh);
     std::vector<Image> ims, rows;
-    size_t cols = size_t(a.num("cols", 4));
+    size_t cols = size_t(std::max(1, a.integer("cols", 4)));
     for (auto& v : views) {
         v.resize(5, .5);
         ims.push_back(renderView(m, inspectionCamera(b, v[0], v[1], v[2], v[3], v[4]), o));
@@ -111,7 +126,7 @@ static int cmdPanel(const Args& a) {
 
 static RepairOptions repairOptions(const Args& a) {
     RepairOptions o;
-    o.resolution = int(a.num("res", o.resolution));
+    o.resolution = a.integer("res", o.resolution);
     o.holeRadius = a.num("hole", o.holeRadius);
     o.patchRadius = a.num("patch", o.patchRadius);
     o.vesselRadius = a.num("vessel", o.vesselRadius);
@@ -186,9 +201,10 @@ static std::vector<ReferenceView> referenceViews(const Args& a) {
         v.image = loadImage(p.at(0));
         std::string problem = maskProblem(v.image);
         if (!problem.empty()) throw std::runtime_error(p[0] + ": " + problem);
-        if (p.size() > 1) v.azimuth = std::stod(p[1]);
-        if (p.size() > 2) v.elevation = std::stod(p[2]);
-        if (p.size() > 3) v.weight = std::stod(p[3]);
+        if (p.size() > 1) v.azimuth = number("--ref azimuth", p[1]);
+        if (p.size() > 2) v.elevation = number("--ref elevation", p[2]);
+        if (p.size() > 3) v.weight = number("--ref weight", p[3]);
+        if (v.weight < 0) throw std::runtime_error("--ref weight must not be negative");
         r.push_back(std::move(v));
     }
     if (r.empty()) throw std::runtime_error("at least one --ref image,azimuth is needed");
@@ -196,7 +212,8 @@ static std::vector<ReferenceView> referenceViews(const Args& a) {
 }
 static ColorOptions colorOptions(const Args& a) {
     ColorOptions o;
-    o.regions = int(a.num("regions", o.regions));
+    o.regions = a.integer("regions", o.regions);
+    if (o.regions < 1 || o.regions > kMaxClusters) throw std::runtime_error("--regions must be between 1 and " + std::to_string(kMaxClusters));
     o.mergeDistance = a.num("merge", o.mergeDistance);
     o.delight = a.num("delight", o.delight);
     o.detail = a.num("detail", o.detail);
@@ -247,9 +264,9 @@ static BakeOptions bakeOptions(const Args& a) {
     BakeOptions o;
     o.roughness = float(a.num("roughness", o.roughness));
     o.metallic = float(a.num("metallic", o.metallic));
-    o.samples = int(a.num("samples", o.samples));
+    o.samples = a.integer("samples", o.samples);
     for (auto& s : a.all("material")) { // r,g,b,roughness,metallic with sRGB 0..255 colours
-        auto v = numbers(s);
+        auto v = numbers("--material", s);
         if (v.size() != 5) throw std::runtime_error("--material needs r,g,b,roughness,metallic");
         o.materials.push_back({srgbToLinear(V3{float(v[0]), float(v[1]), float(v[2])} / 255.f), float(v[3]), float(v[4])});
     }
@@ -270,13 +287,21 @@ static std::string jsonString(const std::string& s) {
 }
 
 struct Lod { size_t triangles; int texture; std::string name; };
-// Names are "150k" or "1500". Levels with equal triangle counts carry the texture size as well.
+// Counts may be given as 150000 or 150k. Names are "150k" or "1500". Levels with equal triangle counts carry the texture size as well.
 static std::vector<Lod> lodList(const Args& a) {
     auto given = a.all("lod");
     if (given.empty()) given = {"150000,2048"};
     std::vector<Lod> r;
     for (auto& s : given) {
-        auto v = numbers(s);
+        std::string plain = s;
+        size_t comma = std::min(s.find(','), s.size());
+        double unit = 1;
+        if (comma > 1 && (s[comma - 1] == 'k' || s[comma - 1] == 'K')) {
+            plain.erase(comma - 1, 1);
+            unit = 1000;
+        }
+        auto v = numbers("--lod", plain);
+        if (!v.empty()) v[0] = std::round(v[0] * unit);
         if (v.empty() || v.size() > 2 || !(v[0] >= 4 && v[0] < 1e9) || (v.size() > 1 && !(v[1] >= 16 && v[1] <= 16384))) throw std::runtime_error("--lod needs triangles,texture with a texture size from 16 to 16384");
         Lod l{size_t(v[0]), v.size() > 1 ? int(v[1]) : 2048, ""};
         l.name = l.triangles % 1000 ? std::to_string(l.triangles) : std::to_string(l.triangles / 1000) + "k";
@@ -298,6 +323,8 @@ static int cmdFinish(const Args& a) {
     // Everything that can be wrong with the arguments shows before the long computation.
     createParentFolder(a.pos[1]);
     const BakeOptions baking = bakeOptions(a);
+    const RepairOptions repairing = repairOptions(a);
+    const ColorOptions colouring = colorOptions(a);
     std::vector<Lod> lods = lodList(a);
     auto views = referenceViews(a);
     Model in = loadGlb(a.pos[0]);
@@ -307,14 +334,14 @@ static int cmdFinish(const Args& a) {
         clean = weldPositions(loadGlb(a.str("clean")).mesh);
         rr.after = analyzeTopology(clean);
     } else {
-        clean = repairMesh(in.mesh, repairOptions(a), &rr);
+        clean = repairMesh(in.mesh, repairing, &rr);
         printRepair(rr);
     }
     clean.col.clear();
     computeNormals(clean);
     SurfaceColor color;
     std::vector<FitResult> fits;
-    color.build(clean, views, colorOptions(a), &fits);
+    color.build(clean, views, colouring, &fits);
     for (auto& f : fits) printFit(f.report, f.cam);
     printRegions(color);
     std::string js = "{\n  \"input_triangles\": " + std::to_string(in.mesh.triangleCount()) + ",\n  \"repaired_triangles\": " + std::to_string(clean.triangleCount()) +
@@ -374,17 +401,17 @@ static int cmdScene(const Args& a) {
         if (p.size() < 5) throw std::runtime_error("--add needs file,x,z,height,yaw");
         SceneObject o;
         o.parts = loadGlbParts(p[0]);
-        o.position = {std::stof(p[1]), 0, std::stof(p[2])};
-        o.height = std::stof(p[3]);
-        o.yaw = std::stof(p[4]);
+        o.position = {float(number("--add x", p[1])), 0, float(number("--add z", p[2]))};
+        o.height = float(number("--add height", p[3]));
+        o.yaw = float(number("--add yaw", p[4]));
         objs.push_back(std::move(o));
     }
     SceneOptions o;
-    o.w = int(a.num("width", o.w));
-    o.h = int(a.num("height", o.h));
+    o.w = a.integer("width", o.w);
+    o.h = a.integer("height", o.h);
     o.seconds = a.num("seconds", o.seconds);
     o.fps = a.num("fps", o.fps);
-    o.supersample = int(a.num("ss", o.supersample));
+    o.supersample = a.integer("ss", o.supersample);
     o.startAzimuth = a.num("azimuth", o.startAzimuth);
     o.sweep = a.num("sweep", o.sweep);
     o.elevation = a.num("elevation", o.elevation);
@@ -392,9 +419,9 @@ static int cmdScene(const Args& a) {
     o.distance = a.num("distance", o.distance);
     o.targetHeight = a.num("target", o.targetHeight);
     o.fov = a.num("fov", o.fov);
-    o.bakeRays = int(a.num("rays", o.bakeRays));
+    o.bakeRays = a.integer("rays", o.bakeRays);
     o.rug = !a.has("no-rug");
-    o.still = int(a.num("still", -1));
+    o.still = a.integer("still", -1);
     o.ffmpeg = a.str("ffmpeg", o.ffmpeg);
     SceneReport r = renderTurntable(std::move(objs), a.pos[1], o);
     std::printf("scene: %d frames, lighting %.1f s, rendering %.1f s, video %s\n", r.frames, r.bakeSeconds, r.renderSeconds, r.video ? (a.pos[1] + ".mp4").c_str() : "not written");
@@ -426,17 +453,20 @@ int main(int argc, char** argv) {
         std::printf("\n");
         return argc < 2 ? 0 : 2;
     }
+    // Options that stand alone; every other one takes the argument that follows it.
+    static const std::set<std::string> switches = {"mark", "no-edges", "no-elastic", "no-rug", "show-regions"};
     Args a;
-    for (int i = 2; i < argc; i++) {
-        std::string s = args[size_t(i)];
-        if (s.rfind("--", 0) == 0) {
-            bool val = i + 1 < argc && args[size_t(i) + 1].rfind("--", 0) != 0;
-            a.opt.emplace(s.substr(2), val ? args[size_t(++i)] : "1");
-        } else a.pos.push_back(s);
-    }
     double t0 = now();
     try {
-        setThreadCount(int(a.num("threads", 6)));
+        for (int i = 2; i < argc; i++) {
+            std::string s = args[size_t(i)];
+            if (s.rfind("--", 0) != 0) { a.pos.push_back(s); continue; }
+            s.erase(0, 2);
+            const bool alone = switches.count(s) > 0;
+            if (!alone && (i + 1 >= argc || args[size_t(i) + 1].rfind("--", 0) == 0)) throw std::runtime_error("--" + s + " needs a value");
+            a.opt.emplace(s, alone ? "1" : args[size_t(++i)]);
+        }
+        setThreadCount(a.integer("threads", 6));
         int r = cmds[args[1]](a);
         std::printf("done in %.1f s, peak memory %.0f MB\n", now() - t0, peakMemoryMb());
         return r;

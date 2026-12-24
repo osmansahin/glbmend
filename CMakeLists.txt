@@ -69,9 +69,9 @@ if(MK_BUILD_TESTS AND EXISTS ${CMAKE_SOURCE_DIR}/tests/tests.cpp)
   if(MSVC)
     target_compile_options(mk_tests PRIVATE /O2 /utf-8)
   endif()
-  # Independent parts, so that `ctest -j 4` finishes sooner.
-  foreach(part RANGE 1 4)
-    add_test(NAME unit_${part} COMMAND mk_tests --part ${part}/4)
+  # Independent parts, so that `ctest -j 8` finishes sooner.
+  foreach(part RANGE 1 8)
+    add_test(NAME unit_${part} COMMAND mk_tests --part ${part}/8)
   endforeach()
   find_package(Python3 COMPONENTS Interpreter)
   if(Python3_FOUND)
