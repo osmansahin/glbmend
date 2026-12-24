@@ -1,0 +1,365 @@
+// Command line front end.
+#include "mk/bake.hpp"
+#include "mk/camera.hpp"
+#include "mk/color.hpp"
+#include "mk/glb.hpp"
+#include "mk/parallel.hpp"
+#include "mk/render.hpp"
+#include "mk/repair.hpp"
+#include "mk/scene.hpp"
+#include <chrono>
+#include <cstdio>
+#include <functional>
+#include <map>
+#include <sstream>
+#include <stdexcept>
+#ifdef _WIN32
+#define WIN32_LEAN_AND_MEAN
+#include <windows.h>
+#include <psapi.h>
+#pragma comment(lib, "psapi.lib")
+#endif
+
+using namespace mk;
+
+static double now() { return std::chrono::duration<double>(std::chrono::steady_clock::now().time_since_epoch()).count(); }
+static double peakMemoryMb() {
+#ifdef _WIN32
+    PROCESS_MEMORY_COUNTERS c{};
+    GetProcessMemoryInfo(GetCurrentProcess(), &c, sizeof c);
+    return double(c.PeakWorkingSetSize) / 1048576.0;
+#else
+    return 0;
+#endif
+}
+
+struct Args {
+    std::vector<std::string> pos;
+    std::multimap<std::string, std::string> opt;
+    bool has(const std::string& k) const { return opt.count(k) > 0; }
+    std::string str(const std::string& k, const std::string& d = "") const {
+        auto it = opt.find(k);
+        return it == opt.end() ? d : it->second;
+    }
+    double num(const std::string& k, double d) const { return has(k) ? std::stod(str(k)) : d; }
+    std::vector<std::string> all(const std::string& k) const {
+        std::vector<std::string> r;
+        auto q = opt.equal_range(k);
+        for (auto i = q.first; i != q.second; ++i) r.push_back(i->second);
+        return r;
+    }
+};
+static std::vector<double> numbers(const std::string& s) {
+    std::vector<double> r;
+    std::stringstream ss(s);
+    std::string t;
+    while (std::getline(ss, t, ',')) r.push_back(std::stod(t));
+    return r;
+}
+
+static void printTopology(const char* label, const Mesh& m) {
+    Topology t = analyzeTopology(m);
+    Bounds b = boundsOf(m);
+    std::printf("%s: %zu vertices, %zu triangles, %zu components, open %zu, nonmanifold edges %zu, misoriented %zu, nonmanifold vertices %zu, degenerate %zu, volume %.5f, area %.4f, size %.3f %.3f %.3f, %s\n",
+                label, t.vertices, t.triangles, t.components, t.boundaryEdges, t.nonManifoldEdges, t.misorientedEdges, t.nonManifoldVertices, t.degenerateTriangles, t.volume, t.area, b.size().x, b.size().y, b.size().z, t.explain().c_str());
+}
+
+static int cmdInfo(const Args& a) {
+    for (auto& p : a.pos) printTopology(p.c_str(), loadGlb(p).mesh);
+    return 0;
+}
+
+// panel in.glb out.png [--front 270] [--view az,el,u,v,span]... [--shade lit|albedo|clay|normal] [--size 640]
+static int cmdPanel(const Args& a) {
+    if (a.pos.size() < 2) throw std::runtime_error("panel needs input.glb output.png");
+    Model m = loadGlb(a.pos[0]);
+    if (m.mesh.nrm.empty()) computeNormals(m.mesh);
+    double f = a.num("front", 270);
+    ViewOptions o;
+    o.w = o.h = int(a.num("size", 640));
+    std::string sh = a.str("shade", "lit");
+    o.shade = sh == "clay" ? Shade::Clay : sh == "albedo" ? Shade::Albedo : sh == "normal" ? Shade::Normal : Shade::Lit;
+    std::vector<std::vector<double>> views;
+    for (auto& s : a.all("view")) views.push_back(numbers(s));
+    if (views.empty()) views = {{f, 0, .5, .5, 1.08}, {f + 90, 0, .5, .5, 1.08}, {f + 180, 0, .5, .5, 1.08}, {f - 90, 0, .5, .5, 1.08}};
+    Bounds b = boundsOf(m.mesh);
+    std::vector<Image> ims, rows;
+    size_t cols = size_t(a.num("cols", 4));
+    for (auto& v : views) {
+        v.resize(5, .5);
+        ims.push_back(renderView(m, inspectionCamera(b, v[0], v[1], v[2], v[3], v[4]), o));
+        if (ims.size() == cols) { rows.push_back(hstack(ims)); ims.clear(); }
+    }
+    if (!ims.empty()) rows.push_back(hstack(ims));
+    savePng(a.pos[1], vstack(rows));
+    return 0;
+}
+
+static RepairOptions repairOptions(const Args& a) {
+    RepairOptions o;
+    o.resolution = int(a.num("res", o.resolution));
+    o.holeRadius = a.num("hole", o.holeRadius);
+    o.patchRadius = a.num("patch", o.patchRadius);
+    o.vesselRadius = a.num("vessel", o.vesselRadius);
+    o.flakeThickness = a.num("flake", o.flakeThickness);
+    o.minComponent = a.num("min-component", o.minComponent);
+    o.polish = a.num("polish", o.polish);
+    return o;
+}
+static void printRepair(const RepairReport& r) {
+    std::printf("repair: %zu of %zu input shells removed, %zu flakes (%zu voxels), %zu loose solids, %zu ambiguous nodes fixed, %zu new patches (%.2f %% of vertices)\n",
+                r.removedComponents, r.inputComponents, r.flakeCount, r.flakeVoxels, r.removedSolids, r.ambiguousFixes, r.tunnelPatches, r.newSurfaceShare * 100);
+    std::printf("repair: %zu triangles, genus %lld, %s, nonmanifold vertices %zu\n", r.after.triangles, (2 * (long long)r.after.components - r.after.euler) / 2, r.after.explain().c_str(), r.after.nonManifoldVertices);
+    std::printf("deviation (%% of longest side): repaired to input mean %.4f p95 %.4f p99 %.4f max %.4f; visible input to repaired mean %.4f p95 %.4f p99 %.4f\n",
+                r.devMean * 100, r.devP95 * 100, r.devP99 * 100, r.devMax * 100, r.covMean * 100, r.covP95 * 100, r.covP99 * 100);
+    std::printf("repair time %.1f s\n", r.seconds);
+}
+// repair in.glb out.glb [--res 512] [--hole 0.012] [--flake 0.0085] [--polish 0]
+static int cmdRepair(const Args& a) {
+    if (a.pos.size() < 2) throw std::runtime_error("repair needs input.glb output.glb");
+    Model m = loadGlb(a.pos[0]);
+    RepairReport r;
+    std::vector<uint8_t> gen;
+    Model o;
+    o.mesh = repairMesh(m.mesh, repairOptions(a), &r, &gen);
+    printRepair(r);
+    if (a.has("mark")) {
+        o.mesh.col.assign(o.mesh.pos.size(), {0.6f, 0.6f, 0.6f});
+        for (size_t i = 0; i < gen.size(); i++) if (gen[i]) o.mesh.col[i] = {0.9f, 0.1f, 0.05f};
+    }
+    saveGlb(a.pos[1], o);
+    return 0;
+}
+
+static void printFit(const FitReport& r, const FitCamera& c) {
+    std::printf("camera: azimuth %.2f elevation %.2f roll %.2f distance %.3f fov %.1f deg\n", c.azimuth, c.elevation, c.roll, c.distance, c.fovDegrees());
+    std::printf("silhouette IoU: bounding box fit %.4f, camera fit %.4f, with elastic correction %.4f\n", r.iouBefore, r.iouCamera, r.iouAfter);
+    std::printf("colour edge distance (%% of picture height): %.3f, %.3f, %.3f; elastic shift mean %.1f px, max %.1f px\n", r.edgeBefore, r.edgeCamera, r.edgeAfter, r.meanWarp, r.maxWarp);
+}
+// align model.glb reference.png --azimuth 270 [--overlay out.png]
+static int cmdAlign(const Args& a) {
+    if (a.pos.size() < 2) throw std::runtime_error("align needs model.glb reference.png");
+    Model m = loadGlb(a.pos[0]);
+    Image ref = loadImage(a.pos[1]);
+    FitOptions o;
+    o.azimuth = a.num("azimuth", 270);
+    o.elevation = a.num("elevation", 0);
+    o.elevationTolerance = a.num("elevation-tolerance", o.elevationTolerance);
+    o.azimuthTolerance = a.num("azimuth-tolerance", o.azimuthTolerance);
+    o.edges = !a.has("no-edges");
+    FitResult f = fitCamera(m.mesh, ref, o);
+    printFit(f.report, f.cam);
+    if (a.has("overlay")) {
+        savePng(a.str("overlay"), fitOverlay(m.mesh, ref, f));
+        FitResult g = f;
+        g.warp = {};
+        savePng(a.str("overlay") + ".rigid.png", fitOverlay(m.mesh, ref, g));
+    }
+    return 0;
+}
+
+// --view-image file,azimuth[,elevation[,weight]] (repeatable)
+static std::vector<ReferenceView> referenceViews(const Args& a) {
+    std::vector<ReferenceView> r;
+    for (auto& s : a.all("ref")) {
+        std::vector<std::string> p;
+        std::stringstream ss(s);
+        std::string t;
+        while (std::getline(ss, t, ',')) p.push_back(t);
+        ReferenceView v;
+        v.image = loadImage(p[0]);
+        if (p.size() > 1) v.azimuth = std::stod(p[1]);
+        if (p.size() > 2) v.elevation = std::stod(p[2]);
+        if (p.size() > 3) v.weight = std::stod(p[3]);
+        r.push_back(std::move(v));
+    }
+    if (r.empty()) throw std::runtime_error("at least one --ref image,azimuth is needed");
+    return r;
+}
+static ColorOptions colorOptions(const Args& a) {
+    ColorOptions o;
+    o.regions = int(a.num("regions", o.regions));
+    o.mergeDistance = a.num("merge", o.mergeDistance);
+    o.delight = a.num("delight", o.delight);
+    o.detail = a.num("detail", o.detail);
+    o.fit.elastic = !a.has("no-elastic");
+    o.fit.elevationTolerance = a.num("elevation-tolerance", o.fit.elevationTolerance);
+    o.fit.azimuthTolerance = a.num("azimuth-tolerance", o.fit.azimuthTolerance);
+    return o;
+}
+static void printRegions(const SurfaceColor& c) {
+    std::printf("colour: %.1f %% of the surface is seen by the references\n", c.seenShare() * 100);
+    for (size_t i = 0; i < c.regions().size(); i++) {
+        auto& r = c.regions()[i];
+        V3 s = linearToSrgb(r.color) * 255.f;
+        std::printf("  region %zu: material %d, colour %3.0f %3.0f %3.0f, picture %.1f %%, surface %.1f %%, spread cost %.1f\n", i, r.material, s.x, s.y, s.z, r.imageShare * 100, r.surfaceShare * 100, r.spreadCost);
+    }
+}
+// color clean.glb out.glb --ref image.png,azimuth ... writes vertex colours (debug aid)
+static int cmdColor(const Args& a) {
+    if (a.pos.size() < 2) throw std::runtime_error("color needs clean.glb out.glb");
+    Model m = loadGlb(a.pos[0]);
+    if (m.mesh.nrm.empty()) computeNormals(m.mesh);
+    SurfaceColor c;
+    std::vector<FitResult> fits;
+    c.build(m.mesh, referenceViews(a), colorOptions(a), &fits);
+    for (auto& f : fits) printFit(f.report, f.cam);
+    printRegions(c);
+    m.mesh.col = a.has("show-regions") ? c.vertexRegions() : c.vertexColors();
+    saveGlb(a.pos[1], m);
+    if (a.has("show-regions")) return 0;
+    Model r = m;
+    r.mesh.col = c.vertexRegions();
+    saveGlb(a.pos[1] + ".regions.glb", r);
+    return 0;
+}
+
+static std::vector<std::string> split(const std::string& s, char c) {
+    std::vector<std::string> r;
+    std::stringstream ss(s);
+    std::string t;
+    while (std::getline(ss, t, c)) r.push_back(t);
+    return r;
+}
+static BakeOptions bakeOptions(const Args& a) {
+    BakeOptions o;
+    o.roughness = float(a.num("roughness", o.roughness));
+    o.metallic = float(a.num("metallic", o.metallic));
+    o.samples = int(a.num("samples", o.samples));
+    for (auto& s : a.all("material")) { // r,g,b,roughness,metallic with sRGB 0..255 colours
+        auto v = numbers(s);
+        if (v.size() != 5) throw std::runtime_error("--material needs r,g,b,roughness,metallic");
+        o.materials.push_back({srgbToLinear(V3{float(v[0]), float(v[1]), float(v[2])} / 255.f), float(v[3]), float(v[4])});
+    }
+    return o;
+}
+
+// finish in.glb outdir/name --ref image,azimuth [--ref ...] [--lod triangles,texture]... : the whole pipeline
+static int cmdFinish(const Args& a) {
+    if (a.pos.size() < 2) throw std::runtime_error("finish needs input.glb and an output prefix");
+    double t0 = now();
+    Model in = loadGlb(a.pos[0]);
+    auto views = referenceViews(a);
+    RepairReport rr;
+    Mesh clean;
+    if (a.has("clean")) { // reuse a mesh written by `repair`
+        clean = loadGlb(a.str("clean")).mesh;
+        rr.after = analyzeTopology(clean);
+    } else {
+        clean = repairMesh(in.mesh, repairOptions(a), &rr);
+        printRepair(rr);
+    }
+    clean.col.clear();
+    computeNormals(clean);
+    SurfaceColor color;
+    std::vector<FitResult> fits;
+    color.build(clean, views, colorOptions(a), &fits);
+    for (auto& f : fits) printFit(f.report, f.cam);
+    printRegions(color);
+    auto lods = a.all("lod");
+    if (lods.empty()) lods = {"150000,2048"};
+    std::string js = "{\n  \"input_triangles\": " + std::to_string(in.mesh.triangleCount()) + ",\n  \"repaired_triangles\": " + std::to_string(clean.triangleCount()) +
+                     ",\n  \"repaired_watertight\": " + (rr.after.watertight() ? "true" : "false") + ",\n  \"topology\": \"" + rr.after.explain() + "\"";
+    char buf[512];
+    std::snprintf(buf, sizeof buf, ",\n  \"deviation_percent\": {\"repaired_to_input_p99\": %.4f, \"repaired_to_input_max\": %.4f, \"visible_input_to_repaired_mean\": %.4f, \"visible_input_to_repaired_p95\": %.4f, \"visible_input_to_repaired_p99\": %.4f}", rr.devP99 * 100, rr.devMax * 100, rr.covMean * 100, rr.covP95 * 100, rr.covP99 * 100);
+    js += buf;
+    js += ",\n  \"views\": [";
+    for (size_t i = 0; i < fits.size(); i++) {
+        auto& f = fits[i];
+        std::snprintf(buf, sizeof buf, "%s\n    {\"azimuth\": %.3f, \"elevation\": %.3f, \"roll\": %.3f, \"fov\": %.2f, \"distance\": %.4f, \"iou_bbox\": %.4f, \"iou_camera\": %.4f, \"iou_elastic\": %.4f}", i ? "," : "", f.cam.azimuth, f.cam.elevation, f.cam.roll, f.cam.fovDegrees(), f.cam.distance, f.report.iouBefore, f.report.iouCamera, f.report.iouAfter);
+        js += buf;
+    }
+    js += "\n  ],\n  \"outputs\": [";
+    bool first = true;
+    for (auto& l : lods) {
+        auto v = numbers(l);
+        BakeOptions bo = bakeOptions(a);
+        bo.triangles = size_t(v.at(0));
+        bo.texture = v.size() > 1 ? int(v[1]) : 2048;
+        BakeReport br;
+        Model m = bakeModel(clean, &color, bo, &br);
+        std::string path = a.pos[1] + "-" + std::to_string(bo.triangles / 1000) + "k.glb";
+        saveGlb(path, m);
+        std::printf("bake: %s, %zu triangles, %zu vertices, %zu charts, atlas use %.0f %%, %s, simplification error mean %.4f %% p99 %.4f %% max %.4f %%, %.1f s\n", path.c_str(), br.triangles, br.vertices, br.charts, br.utilization * 100, br.topology.explain().c_str(), br.devMean * 100, br.devP99 * 100, br.devMax * 100, br.seconds);
+        auto parts = split(path, '/');
+        std::snprintf(buf, sizeof buf, "%s\n    {\"file\": \"%s\", \"triangles\": %zu, \"texture\": %d, \"watertight\": %s, \"error_p99_percent\": %.4f}", first ? "" : ",", parts.back().c_str(), br.triangles, bo.texture, br.topology.watertight() ? "true" : "false", br.devP99 * 100);
+        js += buf;
+        first = false;
+    }
+    std::snprintf(buf, sizeof buf, "\n  ],\n  \"seconds\": %.1f,\n  \"peak_memory_mb\": %.0f\n}\n", now() - t0, peakMemoryMb());
+    js += buf;
+    if (FILE* f = std::fopen((a.pos[1] + "-report.json").c_str(), "wb")) {
+        std::fwrite(js.data(), 1, js.size(), f);
+        std::fclose(f);
+    }
+    return 0;
+}
+
+// scene main.glb outdir [--yaw deg] [--add file.glb,x,z,height,yaw]... [--seconds 6] [--still frame]
+static int cmdScene(const Args& a) {
+    if (a.pos.size() < 2) throw std::runtime_error("scene needs model.glb and an output folder");
+    std::vector<SceneObject> objs(1);
+    objs[0].model = loadGlb(a.pos[0]);
+    objs[0].yaw = float(a.num("yaw", 0));
+    for (auto& s : a.all("add")) {
+        auto p = split(s, ',');
+        if (p.size() < 5) throw std::runtime_error("--add needs file,x,z,height,yaw");
+        SceneObject o;
+        o.model = loadGlb(p[0]);
+        o.position = {std::stof(p[1]), 0, std::stof(p[2])};
+        o.height = std::stof(p[3]);
+        o.yaw = std::stof(p[4]);
+        objs.push_back(std::move(o));
+    }
+    SceneOptions o;
+    o.w = int(a.num("width", o.w));
+    o.h = int(a.num("height", o.h));
+    o.seconds = a.num("seconds", o.seconds);
+    o.fps = a.num("fps", o.fps);
+    o.supersample = int(a.num("ss", o.supersample));
+    o.startAzimuth = a.num("azimuth", o.startAzimuth);
+    o.sweep = a.num("sweep", o.sweep);
+    o.elevation = a.num("elevation", o.elevation);
+    o.elevationSwing = a.num("swing", o.elevationSwing);
+    o.distance = a.num("distance", o.distance);
+    o.targetHeight = a.num("target", o.targetHeight);
+    o.fov = a.num("fov", o.fov);
+    o.bakeRays = int(a.num("rays", o.bakeRays));
+    o.rug = !a.has("no-rug");
+    o.still = int(a.num("still", -1));
+    o.ffmpeg = a.str("ffmpeg", o.ffmpeg);
+    SceneReport r = renderTurntable(std::move(objs), a.pos[1], o);
+    std::printf("scene: %d frames, lighting %.1f s, rendering %.1f s, video %s\n", r.frames, r.bakeSeconds, r.renderSeconds, r.video ? (a.pos[1] + ".mp4").c_str() : "not written");
+    return 0;
+}
+
+int main(int argc, char** argv) {
+#ifdef _WIN32
+    SetPriorityClass(GetCurrentProcess(), BELOW_NORMAL_PRIORITY_CLASS);
+#endif
+    std::map<std::string, std::function<int(const Args&)>> cmds = {{"info", cmdInfo}, {"panel", cmdPanel}, {"repair", cmdRepair}, {"align", cmdAlign}, {"color", cmdColor}, {"finish", cmdFinish}, {"scene", cmdScene}};
+    if (argc < 2 || !cmds.count(argv[1])) {
+        std::printf(MK_PUBLIC_NAME " " MK_VERSION "\nusage: " MK_PUBLIC_NAME " <command> ...\ncommands:");
+        for (auto& c : cmds) std::printf(" %s", c.first.c_str());
+        std::printf("\n");
+        return argc < 2 ? 0 : 2;
+    }
+    Args a;
+    for (int i = 2; i < argc; i++) {
+        std::string s = argv[i];
+        if (s.rfind("--", 0) == 0) {
+            bool val = i + 1 < argc && std::string(argv[i + 1]).rfind("--", 0) != 0;
+            a.opt.emplace(s.substr(2), val ? argv[++i] : "1");
+        } else a.pos.push_back(s);
+    }
+    setThreadCount(int(a.num("threads", 6)));
+    double t0 = now();
+    try {
+        int r = cmds[argv[1]](a);
+        std::printf("done in %.1f s, peak memory %.0f MB\n", now() - t0, peakMemoryMb());
+        return r;
+    } catch (const std::exception& e) {
+        std::fprintf(stderr, "error: %s\n", e.what());
+        return 1;
+    }
+}
