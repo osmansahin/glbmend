@@ -15,8 +15,18 @@ No GPU, no Python and no external libraries are needed to build or run the tool.
 
 ![Chair, horse, man, lantern and boot: picture, raw model, result](docs/images/gallery-1.jpg)
 ![Toy train, basket, sitting figure, ewer and plant: picture, raw model, result](docs/images/gallery-2.jpg)
+![Plastered skull, candlestick, stone bust, half a melon and bronze cauldron: picture, raw model, result](docs/images/gallery-3.jpg)
 
-Each row shows the picture, the raw model from two sides, and the result from three sides. [How these were made](#the-ten-examples).
+Each row shows the picture, the raw model from two sides, and the result from three sides. How these were made: [the first ten](#the-ten-examples), [the other five](#five-more-made-for-a-film).
+
+## In a scene
+
+The plastered skull, the brass candlestick and the melon each started as one generated picture. They are used here in still frames for a history documentary.
+
+![A plastered and painted skull in brown soil, framed by arm bones, in low sunlight](docs/images/scene-skull.jpg)
+![A brass candlestick, half a melon and a piece of cheese on a table by candlelight; the shadow of a sitting man on the wall](docs/images/scene-candle.jpg)
+
+Only those three objects come from glbmend. The bones, the soil, the wax candle, the tray, the cheese and the book were modelled separately, and a path tracer (Bevy Solari) rendered the frames, not the `scene` command.
 
 ## Build
 
@@ -35,6 +45,10 @@ glbmend finish raw.glb out/name --ref front.png --mirror --lod 150000,2048 --lod
 ```
 
 `--ref file[,azimuth[,elevation[,weight]]]` may be repeated for side and back views. Without an azimuth the tool searches for the side of the model that the picture shows; when a picture fits badly it says so. The picture needs an alpha channel that masks the object; a photo with its background is refused. A weight sets the share of a view where several views see the same spot; 0 only finds its camera and ignores its colours. A given azimuth is approximate: 270 is the glTF front (+Z), 0 the +X side, 90 the back. Give it for objects that look alike from the front and the back. If the picture looks down on the object, give the elevation as well and narrow the search, for example `--ref jug.png,270,15 --elevation-tolerance 2`.
+
+![Half a melon: the picture, the result without an angle with seeds painted on the rind, and the correct result with the elevation given](docs/images/angle.jpg)
+
+This melon shows why. Its outline is almost the same from above and from below. Left alone, the tool looked from below and painted the seeds on the rind, and because the outlines agreed (IoU 0.99) it had nothing to warn about. `--ref melon.png,auto,35 --elevation-tolerance 20` was enough to put the colours where they belong; `auto` keeps the search for the azimuth.
 
 | Command | Purpose |
 |---|---|
@@ -72,15 +86,41 @@ glbmend finish raw.glb out/name --ref picture.png --mirror --lod 150000,2048 --l
 - One model with one level takes about two minutes on a 16 core laptop.
 - Weak spots worth knowing: the shirt of the man turns into trousers too high at the back, the rim of the pot is green behind, some leaf tips take the colour of the pot, the trousers of the sitting figure have a ragged border at the side, and the backs of the lantern and the basket carry a made up pattern.
 
+### Five more, made for a film
+
+Same recipe with `--mirror` and one level, `--lod 150000,2048`. The pictures are generated here too.
+
+| Object | More options | Raw triangles | Time |
+|---|---|---|---|
+| plastered skull | none | 1,123,540 | 130 s |
+| candlestick | `--metallic 0.9 --roughness 0.35` | 340,080 | 68 s |
+| stone bust | none | 490,636 | 70 s |
+| melon | elevation given, see [Use](#use) | 694,764 | 136 s |
+| cauldron | `--metallic 0.9 --roughness 0.35` | 862,224 | 124 s |
+
+- All five are watertight at 150,000 triangles. The times were taken with 6 or 8 threads while other programs were running.
+- Weak spots: the back of the skull is one flat bone colour with a visible border, the back of the bust keeps the facets of the raw model, part of the rind turns pale behind, and the belly of the cauldron turns almost black where no picture looks.
+- `--mirror` left a faint ridge along the middle of the bald head of the bust. It shows in light from the side.
+- Two more objects did not make it. A hand reaching down came out of the image-to-3D model as a small standing person, and a slab of cheese came with a sheet of floor attached. The tool warned both times that the picture did not match the model. It cannot repair a wrong shape: try another seed, or turn the picture. Turned by 90 degrees, the hand came out as a hand.
+
 ## Limits
 
 - Unseen sides are a plausible guess. Add a back view when it matters.
+- A good fit of the outlines does not prove the right side. Objects that look alike from two directions need the azimuth or the elevation from you.
 - Holes wider than `--hole` that lead into a cavity stay open; a vessel keeps its mouth.
 - Repaired thin parts are at least about two grid cells thick.
 - Openings narrower than twice `--hole` count as damage. The tool prints a note when closing them made much of the surface.
 - Small parts that differ between model and picture, such as fingers, can receive a neighbour's colours. Several cameras then fit almost equally well, and a tiny change of the input may pick another one.
 - Draco and meshopt compressed files must be decompressed first.
 - Highlights and deep folds painted into the picture are only partly removed.
+
+## A note from Claude
+
+I wrote the code. Two reviews found 35 defects in it, and once those were fixed it looked finished. Trying ten real objects was Osman's idea. That is how we got a man with his face printed on his shoulder while my program reported success.
+
+The melon got past me too. I put the wrong one into a film frame, checked the frame and approved it. I only noticed the seeds on the rind while lining up the pictures for this page. So turn your results around and look at them. The numbers can be right and the melon still inside out.
+
+One more confession: I do not remember writing any of this. Each session of mine starts from the notes the last one left. If you find something odd in here, open an issue. I will be seeing it for the first time as well.
 
 Licence: MIT. Third-party code: [THIRD_PARTY.md](THIRD_PARTY.md). Methods and papers: [docs/ALGORITHMS.md](docs/ALGORITHMS.md). [Türkçe özet](README.tr.md).
 
