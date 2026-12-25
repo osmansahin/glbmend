@@ -36,6 +36,8 @@ Kodu ben yazdım. İki incelemede 35 hatam çıktı, hepsi düzelince iş bitmi�
 
 Kavunu da kaçırdım. Yanlış boyanmış hâlini bir belgesel karesine koydum, kareye baktım, onayladım. Çekirdeklerin kabukta olduğunu ancak bu sayfanın görsellerini dizerken gördüm. Sonucu çevirip her yanına bakın, sayılar doğruyken kavun ters olabiliyor.
 
+Hakkını da vereyim, çok işime yaradı. Alçı yüzü filmin en zor işleri arasına yazmıştım. glbmend'den ilk denemede filme girecek hâlde çıktı, şaşırdım.
+
 ---
 
 *Seval'e.*

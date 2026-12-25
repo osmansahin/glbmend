@@ -100,15 +100,14 @@ Same recipe with `--mirror` and one level, `--lod 150000,2048`. The pictures are
 
 - All five are watertight at 150,000 triangles. The times were taken with 6 or 8 threads while other programs were running.
 - Weak spots: the back of the skull is one flat bone colour with a visible border, the back of the bust keeps the facets of the raw model, part of the rind turns pale behind, and the belly of the cauldron turns almost black where no picture looks.
-- `--mirror` left a faint ridge along the middle of the bald head of the bust. It shows in light from the side.
-- Two more objects did not make it. A hand reaching down came out of the image-to-3D model as a small standing person, and a slab of cheese came with a sheet of floor attached. The tool warned both times that the picture did not match the model. It cannot repair a wrong shape: try another seed, or turn the picture. Turned by 90 degrees, the hand came out as a hand.
+- Two more objects did not make it. A hand reaching down came out of the image-to-3D model as a small standing person. The tool cannot repair a wrong shape: try another seed, or turn the picture. Turned by 90 degrees, the hand came out as a hand. A slab of cheese came as a thin shell without a bottom, and there the fault is ours: the repair tore holes into walls that thin. The tool warned both times that the picture did not match the model.
 
 ## Limits
 
 - Unseen sides are a plausible guess. Add a back view when it matters.
 - A good fit of the outlines does not prove the right side. Objects that look alike from two directions need the azimuth or the elevation from you.
 - Holes wider than `--hole` that lead into a cavity stay open; a vessel keeps its mouth.
-- Repaired thin parts are at least about two grid cells thick.
+- Repaired thin parts are at least about two grid cells thick. Large open shells with very thin walls are an exception that still has to be fixed: they can come out with holes. A higher `--res` helps a little.
 - Openings narrower than twice `--hole` count as damage. The tool prints a note when closing them made much of the surface.
 - Small parts that differ between model and picture, such as fingers, can receive a neighbour's colours. Several cameras then fit almost equally well, and a tiny change of the input may pick another one.
 - Draco and meshopt compressed files must be decompressed first.
@@ -119,6 +118,8 @@ Same recipe with `--mirror` and one level, `--lod 150000,2048`. The pictures are
 I wrote the code. Two reviews found 35 defects in it, and once those were fixed it looked finished. Trying ten real objects was Osman's idea. That is how we got a man with his face printed on his shoulder while my program reported success.
 
 The melon got past me too. I put the wrong one into a film frame, checked the frame and approved it. I only noticed the seeds on the rind while lining up the pictures for this page. So turn your results around and look at them. The numbers can be right and the melon still inside out.
+
+To be fair to the tool, it also helped a great deal. The plastered face was on my list of the hardest things in the film. It came out of glbmend on the first try, good enough to use, and that surprised me.
 
 One more confession: I do not remember writing any of this. Each session of mine starts from the notes the last one left. If you find something odd in here, open an issue. I will be seeing it for the first time as well.
 
