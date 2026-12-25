@@ -61,7 +61,7 @@ typedef struct mk_repair_report {
 typedef struct mk_view {
     const uint8_t* rgba; /* 8 bit sRGB, straight alpha = object mask (transparent around the object), top row first */
     int32_t width, height;
-    double azimuth, elevation; /* approximate direction in degrees */
+    double azimuth, elevation; /* approximate direction in degrees; the azimuth is searched for when it is NaN */
     double weight;             /* share against other views that see the same spot: 1 = normal, 0 = only find
                                   the camera of this picture and ignore its colours; never negative */
 } mk_view;

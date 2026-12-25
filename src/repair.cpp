@@ -556,16 +556,40 @@ Mesh repairMesh(const Mesh& input, const RepairOptions& opt, RepairReport* repor
         std::vector<uint8_t> flake(ds.size(), 0);
         for (size_t i = 0; i < N; i++)
             if (did[i] && dcore[i] >= stick2) flake[did[i]] = 1;
-        // A flake hangs on one side only. A thin wall is held along most of its outline, and
-        // anything large is a real sheet: both stay.
+        // The big flakes of real models float free or hang on by a few voxels. What is held along
+        // most of its outline is a thin wall, what is large is a real sheet, and what grows out of
+        // the body or bridges a gap (a leaf, the ring of a lantern) is a thin part: all of them stay.
         std::vector<size_t> contact(ds.size(), 0);
-        for (size_t i = 0; i < N; i++)
-            if (did[i] && flake[did[i]]) forNeighbors(g, i, [&](size_t q, size_t, int) { contact[did[i]] += solid[q] && did[q] != did[i]; });
+        std::vector<std::vector<size_t>> held(ds.size());
+        for (size_t i = 0; i < N; i++) {
+            if (!did[i] || !flake[did[i]]) continue;
+            size_t n = 0;
+            forNeighbors(g, i, [&](size_t q, size_t, int) { n += solid[q] && did[q] != did[i]; });
+            contact[did[i]] += n;
+            if (n) held[did[i]].push_back(i);
+        }
+        auto cell = [&](size_t i) { return V3{float(i % strideY), float(i % strideZ / strideY), float(i / strideZ)}; };
+        // Largest distance between two separate places where the part is held, in voxels.
+        auto span = [&](const std::vector<size_t>& v) {
+            std::vector<uint8_t> near(v.size(), 0);
+            std::vector<size_t> st{0};
+            near[0] = 1;
+            while (!st.empty()) {
+                V3 p = cell(v[st.back()]);
+                st.pop_back();
+                for (size_t b = 0; b < v.size(); b++) if (!near[b] && length(p - cell(v[b])) < 3.5f) { near[b] = 1; st.push_back(b); }
+            }
+            float far = 0;
+            for (size_t a = 0; a < v.size(); a++) if (near[a]) for (size_t b = 0; b < v.size(); b++) if (!near[b]) far = std::max(far, length(cell(v[a]) - cell(v[b])));
+            return far;
+        };
         double plate = 2 * ro, maxVoxels = std::pow(0.06 * opt.resolution, 2) * plate;
         for (size_t c = 1; c < flake.size(); c++) {
             if (!flake[c]) continue;
             double outline = 2 * std::sqrt(kPi * double(ds[c]) / plate) * plate;
-            if (double(ds[c]) > maxVoxels || double(contact[c]) > 0.45 * outline) flake[c] = 0;
+            const double size = double(ds[c]), hold = double(contact[c]);
+            if (size > maxVoxels || hold > 0.45 * outline || (size > 0.1 * maxVoxels && hold > plate * plate)) flake[c] = 0;
+            else if (size > 0.05 * maxVoxels && held[c].size() > 1 && held[c].size() < 4000 && span(held[c]) > 3 * plate) flake[c] = 0;
             rep.flakeCount += flake[c];
         }
         for (size_t i = 0; i < N; i++)

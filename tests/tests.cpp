@@ -406,6 +406,19 @@ static void testCameraRecovery() {
     CHECK(r.report.iouCamera > r.report.iouBefore);
     NEAR(r.cam.azimuth, 275, 2.5);
     NEAR(r.cam.elevation, 5, 2.5);
+    CHECK(!r.report.doubtful);
+    // Without an azimuth the whole circle is searched.
+    fo.azimuth = std::nan("");
+    r = fitCamera(m, im, fo);
+    CHECK(r.report.iouCamera > 0.98);
+    NEAR(std::remainder(r.cam.azimuth - 275, 360.0), 0, 3);
+    CHECK(!r.report.doubtful);
+    // A wrong azimuth is kept, but reported together with the better one.
+    fo.azimuth = 180;
+    r = fitCamera(m, im, fo);
+    CHECK(r.report.doubtful);
+    CHECK(r.report.betterAzimuth >= 0);
+    NEAR(std::remainder(r.report.betterAzimuth - 275, 360.0), 0, 10);
 }
 
 // ---------------------------------------------------------------- regressions found by review
@@ -567,6 +580,168 @@ static double colourShare(const Mesh& m, const std::vector<V3>& c, float skip) {
         good += (c[i].x > c[i].z) == (m.pos[i].y > 0);
     }
     return double(good) / double(std::max<size_t>(1, n));
+}
+
+// The border between two materials lies lower on the back than on the front. Only the washed out
+// colours of the raw model know that; colours that say nothing must change nothing.
+static void testRawColourHint() {
+    Mesh m = bumpy(160, 80, 1.f);
+    computeNormals(m);
+    auto truth = [](V3 p) { return p.y > (p.z > 0 ? 0.05f : -0.2f) ? kRed : kBlue; };
+    Model raw;
+    raw.mesh = m;
+    for (V3 p : m.pos) raw.mesh.col.push_back(V3{0.4f, 0.4f, 0.4f} * 0.7f + srgbToLinear(truth(p).xyz()) * 0.3f);
+    std::vector<V3> taken = surfaceColors(raw, m.pos);
+    CHECK(taken.size() == m.pos.size());
+    double off = 0;
+    for (size_t i = 0; i < taken.size(); i++) off = std::max(off, double(length(taken[i] - raw.mesh.col[i])));
+    CHECK(off < 0.02);
+    auto redBehind = [&](const std::vector<V3>& hint, double* trust) {
+        ColorOptions o = quietColor();
+        o.rawColor = hint;
+        SurfaceColor c;
+        c.build(m, {frontPicture(m, truth)}, o);
+        *trust = c.rawColorTrust();
+        auto v = c.vertexColors();
+        size_t red = 0, n = 0;
+        for (size_t i = 0; i < v.size(); i++) {
+            if (!(m.pos[i].z < -0.3f && m.pos[i].y > -0.15f && m.pos[i].y < 0)) continue;
+            n++;
+            red += v[i].x > v[i].z;
+        }
+        return double(red) / double(std::max<size_t>(1, n));
+    };
+    double with = 0, without = 0, grey = 0;
+    double a = redBehind(taken, &with), b = redBehind({}, &without), c = redBehind(std::vector<V3>(m.pos.size(), V3{0.4f, 0.4f, 0.4f}), &grey);
+    std::printf("  red behind: with raw colours %.2f (trust %.2f), without %.2f, grey %.2f (trust %.2f)\n", a, with, b, c, grey);
+    CHECK(with > 0.8 && a > 0.9);
+    CHECK(b < 0.5);
+    CHECK(grey < 0.1 && c == b);
+}
+
+// A rod along a closed path with a radius that may change.
+static Mesh ring(const std::function<V3(float)>& path, const std::function<float(float)>& radius, V3 up, int n) {
+    Mesh m;
+    const int k = 12;
+    for (int i = 0; i < n; i++) {
+        float t = float(i) / float(n);
+        V3 p = path(t), d = normalize(path(t + 1e-3f) - path(t - 1e-3f)), a = normalize(cross(d, up)), b = cross(a, d);
+        for (int j = 0; j < k; j++) {
+            float w = float(2 * kPi * j / k);
+            m.pos.push_back(p + (a * std::cos(w) + b * std::sin(w)) * radius(t));
+        }
+    }
+    for (int i = 0; i < n; i++)
+        for (int j = 0; j < k; j++) {
+            uint32_t a = uint32_t(i * k + j), b = uint32_t(i * k + (j + 1) % k), c = uint32_t((i + 1) % n * k + j), d = uint32_t((i + 1) % n * k + (j + 1) % k);
+            m.idx.insert(m.idx.end(), {a, b, c, b, d, c});
+        }
+    return m;
+}
+// Found with a brass lantern and a pot plant: half of the carrying ring and many leaves were
+// taken for flakes, because their thinner stretches vanish under the opening.
+static void testThinPartsAreNoFlakes() {
+    Mesh m = sphere(96, 48, 0.4f);
+    append(m, ring([](float t) { return V3{0.11f * std::cos(6.2831853f * t), 0.49f + 0.11f * std::sin(6.2831853f * t), 0}; },
+                  [](float t) { return t > 0.3f && t < 0.7f ? 0.0036f : 0.009f; }, {0, 0, 1}, 160));
+    Mesh leaf = cube(1);
+    for (V3& v : leaf.pos) v = {0.53f + v.x * 0.15f, v.y * 0.02f, v.z * 0.0036f};
+    append(m, leaf);
+    RepairReport r;
+    Mesh o = repairMesh(m, quiet(256), &r);
+    CHECK(r.after.watertight());
+    NEAR(r.after.euler, 0, 0); // genus 1: the ring is whole
+    CHECK(boundsOf(o).hi.x > 0.66f); // the leaf is still there
+    // A loose plate next to the body goes.
+    Mesh p = sphere(96, 48, 0.4f), plate = cube(1);
+    for (V3& v : plate.pos) v = {0.43f + v.x * 0.0025f, v.y * 0.05f, v.z * 0.05f};
+    append(p, plate);
+    CHECK(boundsOf(repairMesh(p, quiet(256), &r)).hi.x < 0.41f);
+}
+
+// One material in several tones stays one, two materials with a sharp border stay two.
+static void testTonesOfOneMaterial() {
+    Mesh m = bumpy(160, 80, 1.f);
+    computeNormals(m);
+    auto kinds = [&](const std::function<V3(V3)>& lin) {
+        SurfaceColor c;
+        c.build(m, {frontPicture(m, [&](V3 p) { return V4(linearToSrgb(lin(p)), 1); })}, quietColor());
+        std::map<int, double> share;
+        for (auto& r : c.regions()) share[r.material] += r.surfaceShare;
+        int n = 0;
+        for (auto& q : share) n += q.second > 0.05;
+        return n;
+    };
+    const V3 coat{0.29f, 0.09f, 0.036f};
+    auto ramp = [](float x) { return clampf(0.5f + x / 0.5f, 0, 1); };
+    CHECK(kinds([&](V3 p) { return coat * (0.3f + 0.9f * ramp(p.y)); }) == 1);                 // shaded coat
+    CHECK(kinds([&](V3 p) { return coat * 0.5f + V3{0.16f, 0.16f, 0.16f} * ramp(p.y); }) == 1); // sheen on leather
+    CHECK(kinds([&](V3 p) { return p.y > 0 ? V3{0.6f, 0.55f, 0.45f} : coat; }) == 2);           // shirt and trousers
+}
+
+// One picture from the front left; the other flank has stripes that only its mirror image knows.
+static void testMirroredView() {
+    Mesh m = sphere(96, 48, 0.3f);
+    for (float s : {-1.f, 1.f}) {
+        append(m, sphere(48, 24, 0.12f, {s * 0.3f, -0.15f, 0.05f}));
+        append(m, sphere(48, 24, 0.07f, {s * 0.14f, 0.3f, 0.08f}));
+    }
+    append(m, sphere(48, 24, 0.09f, {0, 0.02f, 0.3f}));
+    m = repairMesh(m, quiet(160));
+    computeNormals(m);
+    auto truth = [](V3 p) { return std::fabs(p.x) > 0.27f ? kRed : p.y > 0.24f ? kGreen : V4{0.75f, 0.7f, 0.6f, 1}; };
+    Symmetry s = findSymmetry(m);
+    CHECK(s.good());
+    NEAR(s.azimuth, 90, 1);
+    auto right = [&](bool mirror) {
+        std::vector<ReferenceView> v{frontPicture(m, truth, 225)};
+        if (mirror) CHECK(addMirroredViews(v, m) && v.size() == 2);
+        SurfaceColor c;
+        std::vector<FitResult> f;
+        c.build(m, v, quietColor(), &f);
+        if (mirror) { CHECK(!f[1].report.doubtful); NEAR(std::remainder(f[1].cam.azimuth - 315, 360.0), 0, 3); }
+        auto col = c.vertexColors();
+        size_t good = 0, n = 0;
+        for (size_t i = 0; i < col.size(); i++) {
+            if (!(m.pos[i].x > 0.3f && m.nrm[i].x > 0.5f)) continue; // the ear and paw of the hidden flank
+            n++;
+            good += col[i].x > 2 * col[i].y;
+        }
+        return double(good) / double(std::max<size_t>(1, n));
+    };
+    double with = right(true), without = right(false);
+    std::printf("  hidden flank right: with mirror %.2f, without %.2f\n", with, without);
+    CHECK(with > 0.98);
+    CHECK(without < 0.95);
+    // The same object standing askew.
+    Mesh t = m;
+    for (V3& p : t.pos) p = {p.x * std::cos(0.4f) + p.z * std::sin(0.4f), p.y, p.z * std::cos(0.4f) - p.x * std::sin(0.4f)};
+    s = findSymmetry(t);
+    CHECK(s.good());
+    NEAR(s.azimuth, 90 + 0.4 * 180 / kPi, 1.5);
+    // Bulges that no plane maps onto each other: no mirroring.
+    append(m, sphere(48, 24, 0.2f, {0.5f, 0.2f, 0.2f}));
+    append(m, sphere(48, 24, 0.17f, {-0.35f, 0.3f, -0.35f}));
+    std::vector<ReferenceView> v(1);
+    v[0].image = Image(8, 8, {1, 1, 1, 1});
+    CHECK(!addMirroredViews(v, m) && v.size() == 1);
+}
+
+// Wicker: a wall with hundreds of openings has to stay closed however few triangles are asked for.
+static void testOpenworkReduction() {
+    Mesh m = shell(240, 120, 0.5f, 0.46f, [](V3 p) {
+        double a = std::atan2(p.z, p.x) * 24 / kPi, b = std::asin(std::clamp(p.y, -1.f, 1.f)) * 24 / kPi;
+        return std::fabs(p.y) > 0.9f || a - std::floor(a) < 0.45 || b - std::floor(b) < 0.45;
+    });
+    Topology full = analyzeTopology(m);
+    CHECK(full.watertight());
+    for (size_t target : {size_t(20000), size_t(8000)}) {
+        Mesh o = decimate(m, target, nullptr, true);
+        Topology t = analyzeTopology(o);
+        std::printf("  openwork, genus %lld: asked for %zu triangles, got %zu\n", 1 - full.euler / 2, target, o.triangleCount());
+        CHECK(t.watertight());
+        CHECK(o.triangleCount() < 4 * target);
+    }
 }
 
 static void testAnySize() {
@@ -1051,7 +1226,7 @@ static void testRealModel(const std::string& glb, const std::string& png, double
 }
 
 int main(int argc, char** argv) {
-    struct T { const char* name; void (*f)(); } tests[] = {{"math", testMath}, {"rasteriser", testRaster}, {"bvh", testBvh}, {"topology and glb", testTopologyAndGlb}, {"repair", testRepair}, {"simplification", testDecimate}, {"camera recovery", testCameraRecovery}, {"colour and baking", testColorAndBake}, {"two views", testTwoViews},
+    struct T { const char* name; void (*f)(); } tests[] = {{"math", testMath}, {"rasteriser", testRaster}, {"bvh", testBvh}, {"topology and glb", testTopologyAndGlb}, {"repair", testRepair}, {"simplification", testDecimate}, {"camera recovery", testCameraRecovery}, {"colour and baking", testColorAndBake}, {"two views", testTwoViews}, {"raw colour hint", testRawColourHint}, {"thin parts", testThinPartsAreNoFlakes}, {"tones", testTonesOfOneMaterial}, {"mirror", testMirroredView}, {"openwork", testOpenworkReduction},
         {"parallel errors", testParallelErrors}, {"broken input", testBrokenInput}, {"many shells", testManyShells}, {"grid distance", testGridDistance}, {"reversed input", testReversedInput}, {"repeatable", testRepeatable}, {"any size", testAnySize},
         {"dense bake", testDenseBake}, {"materials, samples", testMaterialsAndSamples}, {"split and separate", testSplitAndSeparateParts}, {"view weight", testViewWeight}, {"mask needed", testMaskNeeded}, {"detail alignment", testDetailAlignment},
         {"foreign glb", testForeignGlb}, {"locale and paths", testLocaleAndPaths}, {"deep tree", testDeepTree}, {"thread count", testThreadCountChanges}, {"seam lighting", testSeamLighting}, {"many regions", testManyRegions}};

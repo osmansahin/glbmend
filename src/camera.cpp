@@ -75,13 +75,15 @@ V2 Warp::at(float x, float y) const {
 }
 
 // ---------------------------------------------------------------- simplification
-Mesh decimate(const Mesh& in, size_t target, float* error, bool manifold) {
-    if (in.triangleCount() <= target) return in;
+// One reduction with retries. `rounds` and `grow` say how hard it tries to avoid pinched edges;
+// *pinched tells whether some are left.
+static Mesh reduceOnce(const Mesh& in, size_t target, float* error, bool manifold, int rounds, int grow, bool* pinched) {
     // The library is a quadric simplifier (Garland and Heckbert 1997). It can pinch thin parts so
     // that an edge gets four triangles; those spots are locked and the run repeated.
     std::vector<uint8_t> lock(in.pos.size(), 0);
     Mesh o;
-    for (int round = 0; round < 8; round++) {
+    *pinched = false;
+    for (int round = 0; round < rounds; round++) {
         std::vector<uint32_t> idx(in.idx.size());
         float err = 0;
         size_t n = meshopt_simplifyWithAttributes(idx.data(), in.idx.data(), in.idx.size(), &in.pos[0].x, in.pos.size(), sizeof(V3), nullptr, 0, nullptr, 0, lock.data(), target * 3, 1.0f, 0, &err);
@@ -100,11 +102,12 @@ Mesh decimate(const Mesh& in, size_t target, float* error, bool manifold) {
             if (e[i] == e[i + 2]) { bad.push_back(uint32_t(e[i] >> 32)); bad.push_back(uint32_t(e[i])); }
         o = in;
         o.idx = std::move(idx);
-        if (bad.empty() || !manifold) break;
+        *pinched = !bad.empty();
+        if (bad.empty() || !manifold || round + 1 == rounds) break;
         // Lock a small neighbourhood of the original mesh around every offending edge.
         std::vector<uint8_t> mark(in.pos.size(), 0);
         for (uint32_t v : bad) mark[v] = 1;
-        for (int ring = 0; ring < 3; ring++) {
+        for (int ring = 0; ring < 3 + round * grow; ring++) {
             std::vector<uint8_t> m2 = mark;
             for (size_t i = 0; i < in.idx.size(); i += 3)
                 if (mark[in.idx[i]] || mark[in.idx[i + 1]] || mark[in.idx[i + 2]]) m2[in.idx[i]] = m2[in.idx[i + 1]] = m2[in.idx[i + 2]] = 1;
@@ -114,6 +117,31 @@ Mesh decimate(const Mesh& in, size_t target, float* error, bool manifold) {
     }
     compact(o);
     return o;
+}
+
+Mesh decimate(const Mesh& in, size_t target, float* error, bool manifold) {
+    if (in.triangleCount() <= target) return in;
+    bool pinched = false;
+    Mesh o = reduceOnce(in, target, error, manifold, 8, 0, &pinched);
+    if (!manifold || (!pinched && o.triangleCount() <= target + target / 4)) return o;
+    const Mesh first = pinched ? in : o; // clean, but perhaps far too large
+    // Wicker and openwork pinch in many places, and locking them all in the dense mesh keeps far
+    // too many triangles. From a clean mesh of a few times the wanted size the locks are cheap.
+    Mesh step = in;
+    if (in.triangleCount() > 4 * target) step = decimate(in, 3 * target, nullptr, true);
+    // Hundreds of openings may need more triangles than asked for: keep the smallest clean result.
+    // (With everything locked the mesh comes back clean but whole, so the first one is not enough.)
+    Mesh best = first.triangleCount() < step.triangleCount() ? first : step;
+    for (size_t t = target; t < best.triangleCount(); t += t / 2)
+        for (int grow : {0, 1}) {
+            float e = 0;
+            o = reduceOnce(step, t, &e, true, 24, grow, &pinched);
+            if (pinched || o.triangleCount() >= best.triangleCount()) continue;
+            best = std::move(o);
+            if (error) *error = e;
+            if (best.triangleCount() <= t + t / 4) return best;
+        }
+    return best;
 }
 
 // ---------------------------------------------------------------- edge maps
@@ -307,6 +335,28 @@ double iouOf(const std::vector<uint8_t>& a, const std::vector<uint8_t>& b) {
     return u ? double(i) / double(u) : 0;
 }
 
+// Mean distance between the outlines of model and picture, both ways, as a share of the size of the
+// object in the picture. Unlike the overlap it does not punish thin parts for a shift of a pixel.
+double outlineGap(const ModelMaps& mm, const RefMaps& r) {
+    Map2 dm = distanceTo(mm.outline, r.w, r.h);
+    double a = 0, b = 0;
+    size_t na = 0, nb = 0;
+    int x0 = r.w, x1 = 0, y0 = r.h, y1 = 0;
+    for (size_t i = 0; i < mm.outline.size(); i++) {
+        if (mm.outline[i]) { a += r.dOutline.v[i]; na++; }
+        if (!r.outline[i]) continue;
+        b += dm.v[i];
+        nb++;
+        int x = int(i % size_t(r.w)), y = int(i / size_t(r.w));
+        x0 = std::min(x0, x); x1 = std::max(x1, x); y0 = std::min(y0, y); y1 = std::max(y1, y);
+    }
+    if (!na || !nb) return 1;
+    return (a / double(na) + b / double(nb)) / 2 / std::max({1, x1 - x0, y1 - y0});
+}
+
+// Right directions of real models came to 0.3 to 0.9 % of the size, wrong ones to 0.9 to 5 %.
+constexpr double kLookAroundOutline = 0.5, kDoubtfulOutline = 1.5;
+
 struct Score { double loss, iou, edge; };
 
 Score evaluate(const Mesh& m, const FitCamera& c, const RefMaps& r, bool edges, bool parallel = false) {
@@ -440,7 +490,8 @@ std::string maskProblem(const Image& im) {
     return "";
 }
 
-FitResult fitCamera(const Mesh& full, const Image& ref, const FitOptions& opt) {
+FitResult fitCamera(const Mesh& full, const Image& ref, const FitOptions& given) {
+    FitOptions opt = given;
     std::string problem = maskProblem(ref);
     if (!problem.empty()) throw std::runtime_error(problem);
     FitResult out;
@@ -455,10 +506,10 @@ FitResult fitCamera(const Mesh& full, const Image& ref, const FitOptions& opt) {
     const double s1 = 256.0 / std::max(ref.w, ref.h), s2 = 512.0 / std::max(ref.w, ref.h);
     RefMaps r1 = referenceMaps(ref, s1), r2 = referenceMaps(ref, s2);
 
-    // Baseline: near-orthographic view stretched to the bounding box of the alpha mask.
-    auto initial = [&](double dist, double el, const RefMaps& r) {
+    // Near-orthographic view stretched to the bounding box of the alpha mask.
+    auto towards = [&](double az, double dist, double el, const RefMaps& r) {
         FitCamera c;
-        c.azimuth = opt.azimuth;
+        c.azimuth = az;
         c.elevation = el;
         c.target = D3(b.center());
         c.distance = dist;
@@ -479,10 +530,7 @@ FitResult fitCamera(const Mesh& full, const Image& ref, const FitOptions& opt) {
         }
         return c;
     };
-    FitCamera base = initial(50, opt.elevation, r2);
-    Score before = evaluate(m, base, r2, true);
-    out.report.iouBefore = before.iou;
-    out.report.edgeBefore = before.edge / r2.h * 100;
+    auto initial = [&](double dist, double el, const RefMaps& r) { return towards(opt.azimuth, dist, el, r); };
 
     auto pack = [](const FitCamera& c) { return std::vector<double>{c.azimuth / 10, c.elevation / 10, c.roll / 5, std::log(c.distance) * 3, std::log(c.scale) * 20, c.cx / c.w * 20, c.cy / c.h * 20}; };
     auto unpack = [&](const std::vector<double>& x, const FitCamera& t) {
@@ -493,13 +541,13 @@ FitResult fitCamera(const Mesh& full, const Image& ref, const FitOptions& opt) {
         return c;
     };
     const double diag = length(D3(b.size()));
-    auto objective = [&](const RefMaps& r, const FitCamera& t, bool edges) {
-        return [&, t, edges](const std::vector<double>& x) {
+    auto objectiveNear = [&](double az, const RefMaps& r, const FitCamera& t, bool edges) {
+        return [&, az, t, edges](const std::vector<double>& x) {
             FitCamera c = unpack(x, t);
             // Soft limits around the approximate direction given by the user; cameras
             // inside the object or tilted beyond reason are rejected.
             double pen = 0;
-            pen += std::max(0.0, std::fabs(c.azimuth - opt.azimuth) - opt.azimuthTolerance) * 0.05;
+            pen += std::max(0.0, std::fabs(c.azimuth - az) - opt.azimuthTolerance) * 0.05;
             pen += std::max(0.0, std::fabs(c.elevation - opt.elevation) - opt.elevationTolerance) * 0.05;
             pen += std::max(0.0, std::fabs(c.roll) - 5) * 0.05;
             if (c.distance < diag * 0.8) return 1e3 + diag / c.distance;
@@ -507,10 +555,69 @@ FitResult fitCamera(const Mesh& full, const Image& ref, const FitOptions& opt) {
             return evaluate(m, c, r, edges).loss + pen;
         };
     };
+    auto objective = [&](const RefMaps& r, const FitCamera& t, bool edges) { return objectiveNear(opt.azimuth, r, t, edges); };
+
+    // Tries the whole circle: a rough score every 15 degrees, then a short fit of the best few.
+    // Pictures are often taken from slightly above, so the fit starts level and from above.
+    // Returns the candidates, best first, at least 30 degrees apart.
+    struct Direction { double loss, az, el; };
+    auto searchCircle = [&] {
+        const RefMaps r0 = referenceMaps(ref, 128.0 / std::max(ref.w, ref.h));
+        std::vector<Direction> rough(24), best;
+        parallelFor(rough.size(), 1, [&](size_t bi, size_t ei, int) {
+            for (size_t i = bi; i < ei; i++) {
+                double az = double(i) * 15;
+                rough[i] = {evaluate(m, towards(az, 2.6 * diag / 1.5, opt.elevation, r0), r0, opt.edges).loss, az, opt.elevation};
+            }
+        });
+        auto apart = [](double a, double q) { return std::fabs(std::remainder(a - q, 360.0)); };
+        auto keep = [&](std::vector<Direction>& v, size_t n) {
+            std::sort(v.begin(), v.end(), [](auto& p, auto& q) { return p.loss < q.loss; });
+            std::vector<Direction> k;
+            for (auto& c : v) {
+                bool isNew = k.size() < n;
+                for (auto& o : k) isNew = isNew && apart(c.az, o.az) > 29;
+                if (isNew) k.push_back(c);
+            }
+            v = k;
+        };
+        keep(rough, 6);
+        best.resize(rough.size() * 2);
+        parallelFor(best.size(), 1, [&](size_t bi, size_t ei, int) {
+            for (size_t i = bi; i < ei; i++) {
+                const double az0 = rough[i / 2].az;
+                FitCamera c = towards(az0, 2.6 * diag / 1.5, opt.elevation + (i % 2 ? std::min(15.0, opt.elevationTolerance) : 0.0), r1);
+                auto x = pack(c);
+                double v = nelderMead(x, {0.6, 0.4, 0.2, 0.5, 0.4, 0.2, 0.2}, 160, objectiveNear(az0, r1, c, opt.edges));
+                FitCamera got = unpack(x, c);
+                double az = std::fmod(got.azimuth, 360.0);
+                best[i] = {v, az < 0 ? az + 360 : az, got.elevation};
+            }
+        });
+        keep(best, 8);
+        if (opt.verbose)
+            for (auto& q : best) std::printf("  direction %.0f, elevation %.0f: loss %.4f\n", q.az, q.el, q.loss);
+        return best;
+    };
+    const bool searched = !std::isfinite(opt.azimuth);
+    double searchedElevation = opt.elevation;
+    if (searched) {
+        auto found = searchCircle();
+        opt.azimuth = found[0].az;
+        // The starts below cover 6 degrees to either side; let one of them begin at this elevation.
+        searchedElevation = std::clamp(found[0].el, opt.elevation - opt.elevationTolerance, opt.elevation + opt.elevationTolerance);
+        if (found.size() > 1 && found[1].loss < found[0].loss * 1.15) out.report.rivalAzimuth = found[1].az;
+    }
+
+    FitCamera base = initial(50, opt.elevation, r2);
+    Score before = evaluate(m, base, r2, true);
+    out.report.iouBefore = before.iou;
+    out.report.edgeBefore = before.edge / r2.h * 100;
+
     struct Start { double d, el; };
     std::vector<Start> starts;
     for (double d : {1.6, 2.6, 5.0})
-        for (double e : {-1.0, 1.0}) starts.push_back({d * diag / 1.5, opt.elevation + e * std::min(6.0, opt.elevationTolerance)});
+        for (double e : {-1.0, 1.0}) starts.push_back({d * diag / 1.5, searchedElevation + e * std::min(6.0, opt.elevationTolerance)});
     std::vector<std::pair<double, std::vector<double>>> res(starts.size());
     parallelFor(starts.size(), 1, [&](size_t bi, size_t ei, int) {
         for (size_t i = bi; i < ei; i++) {
@@ -550,6 +657,16 @@ FitResult fitCamera(const Mesh& full, const Image& ref, const FitOptions& opt) {
     Score sc = evaluate(m, cam, r2, true);
     out.report.iouCamera = out.report.iouAfter = sc.iou;
     out.report.edgeCamera = out.report.edgeAfter = sc.edge / r2.h * 100;
+    out.report.outlineDistance = outlineGap(modelMaps(m, cam, false, true), r2) * 100;
+    out.report.doubtful = out.report.outlineDistance > kDoubtfulOutline;
+    if (out.report.outlineDistance > kLookAroundOutline && !searched) {
+        double here = evaluate(m, cam.scaled(s1 / s2), r1, opt.edges).loss;
+        auto found = searchCircle();
+        if (found[0].loss < here * 0.8 && std::fabs(std::remainder(found[0].az - cam.azimuth, 360.0)) > 25) {
+            out.report.betterAzimuth = found[0].az;
+            out.report.doubtful = true;
+        }
+    }
 
     // --- elastic correction: pull model outlines and inner edges to their picture counterparts
     if (opt.elastic) {

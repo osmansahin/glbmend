@@ -2,6 +2,7 @@
 // completes unseen areas from the same material region.
 #pragma once
 #include "camera.hpp"
+#include "glb.hpp"
 #include "image.hpp"
 #include "mesh.hpp"
 #include <array>
@@ -17,7 +18,23 @@ struct ReferenceView {
     double azimuth = 270;    // approximate
     double elevation = 0;
     double weight = 1;       // share against other views that see the same spot; 0 only fits the camera and ignores the colours
+    // Set by addMirroredViews: this picture is view `mirrorOf` flipped, seen from the mirrored
+    // direction. It is dropped when it does not fit.
+    int mirrorOf = -1;
+    double mirrorAzimuth = 90; // direction in the plane of symmetry
 };
+
+// Upright plane through the middle of the model that maps it best onto itself.
+struct Symmetry {
+    double azimuth = 90; // direction in the plane, 0..180: 90 when left and right are the +X and -X sides
+    double gap = 1;      // mean distance of the mirrored surface to the surface, share of the longest side
+    bool good() const { return gap < 0.012; }
+};
+Symmetry findSymmetry(const Mesh& m);
+// Appends a flipped copy of every picture for the other half of a symmetric model, with a small
+// weight, so that it only counts where no real picture looks. Returns false and changes nothing
+// when the model is not symmetric.
+bool addMirroredViews(std::vector<ReferenceView>& views, const Mesh& m, Symmetry* found = nullptr);
 
 struct ColorOptions {
     int regions = 8;          // clusters before merging similar ones, 1..kMaxClusters
@@ -25,6 +42,9 @@ struct ColorOptions {
     double delight = 0.75;    // 0..1 strength of shading removal
     double detail = 1.0;      // strength of synthesised fine detail in unseen areas
     int aoRays = 48;
+    // Optional linear colour of the unprocessed model at every vertex (see surfaceColors). It is
+    // never copied; it helps to tell the materials apart where no picture looks.
+    std::vector<V3> rawColor;
     FitOptions fit;
     bool verbose = true;
 };
@@ -49,6 +69,7 @@ public:
     RegionId regionAt(int tri, float u, float v) const;
     float occlusionAt(int tri, float u, float v) const;
     double seenShare() const { return seen_; }
+    double rawColorTrust() const { return rawTrust_; } // 0..1, how well the raw colours tell the materials apart
     const std::vector<RegionInfo>& regions() const { return regions_; }
     // Per vertex result, for vertex coloured output and debugging.
     std::vector<V3> vertexColors() const;
@@ -80,9 +101,12 @@ private:
     std::vector<float> ao_;
     std::vector<RegionInfo> regions_;
     std::vector<Detail> detail_;
-    double seen_ = 0;
+    double seen_ = 0, rawTrust_ = 0;
     int materials_ = 1;
 };
+
+// Linear colour of `from` at the surface points closest to `at`. Empty when `from` has no colours.
+std::vector<V3> surfaceColors(const Model& from, const std::vector<V3>& at);
 
 // Cosine weighted ambient occlusion per vertex, 1 = fully open.
 std::vector<float> vertexOcclusion(const Mesh& m, int rays, float maxDistance);

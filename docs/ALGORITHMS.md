@@ -23,16 +23,18 @@ Decoders of the TRELLIS family leave a thin wall around an empty interior, with 
 - X. Sun et al., *Fast and Effective Feature-Preserving Mesh Denoising*, TVCG 2007; Y. Zheng et al., *Bilateral Normal Filtering for Mesh Denoising*, TVCG 2011 (optional denoise step).
 
 ## Camera fit (`camera.hpp`)
-Seven parameters: azimuth, elevation, roll, distance, scale, image offset. The cost combines silhouette mismatch weighted by distance with the distance between colour edges of the picture and depth steps or creases of the model. Several starts at low resolution, refinement at 512 pixels. A smooth displacement field then absorbs what no camera can explain, because the generated shape never matches its picture exactly.
+When no azimuth is given, 24 directions are scored roughly and the best few get a short fit, level and from above. Seven parameters: azimuth, elevation, roll, distance, scale, image offset. The cost combines silhouette mismatch weighted by distance with the distance between colour edges of the picture and depth steps or creases of the model. Several starts at low resolution, refinement at 512 pixels. A smooth displacement field then absorbs what no camera can explain, because the generated shape never matches its picture exactly.
 - J. Nelder, R. Mead, *A Simplex Method for Function Minimization*, Computer Journal 1965.
 - G. Borgefors, *Distance Transformations in Digital Images*, CVGIP 1986.
 - P. Besl, N. McKay, *A Method for Registration of 3-D Shapes*, TPAMI 1992 (the elastic step is a 2D relative of ICP).
 
 ## Colour (`color.hpp`)
-Pictures are divided into connected material regions. Regions spread over the surface by shortest paths; concave creases are expensive, so borders settle where cloth meets skin. Materials that rarely reach the outline of the picture (face, hands) spread less, and a hidden point prefers what reaches the outline at its height. Shading is estimated as spherical harmonics of the normal plus occlusion and divided out. Unseen areas get the diffused region colour plus fine detail from a well lit patch of the same material.
+Pictures are divided into connected material regions. Regions spread over the surface by shortest paths; concave creases are expensive, so borders settle where cloth meets skin. Materials that rarely reach the outline of the picture (face, hands) spread less, and a hidden point prefers what reaches the outline at its height. Areas with a gradual border are one material when they differ only in brightness, or when the brighter one is the darker one plus white: shaded fur and the sheen on leather. If the raw model has colours that tell the materials apart where a picture shows them, they also guide the hidden side. Shading is estimated as spherical harmonics of the normal plus occlusion and divided out. Unseen areas get the diffused region colour plus fine detail from a well lit patch of the same material; a patch whose contrast sits in a few wide spots (a crease in skin, a lock of hair) is not repeated.
 - E. Dijkstra, *A Note on Two Problems in Connexion with Graphs*, 1959.
 - R. Ramamoorthi, P. Hanrahan, *An Efficient Representation for Irradiance Environment Maps*, SIGGRAPH 2001.
 - E. Heitz, F. Neyret, *High-Performance By-Example Noise using a Histogram-Preserving Blending Operator*, HPG 2018 (idea of the triangular grid only).
+
+With `--mirror` the upright plane that maps the surface best onto itself is searched. If the halves are close enough, every picture is flipped and fitted from the mirrored direction with a twentieth of its weight, so it only decides where nothing else looks. A flipped picture that fits clearly worse than its original is dropped.
 
 ## Baking and scene
 - M. Garland, P. Heckbert, *Surface Simplification Using Quadric Error Metrics*, SIGGRAPH 1997 (through meshoptimizer).

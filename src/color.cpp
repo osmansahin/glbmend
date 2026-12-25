@@ -125,6 +125,94 @@ std::vector<float> vertexOcclusion(const Mesh& m, int rays, float maxDist) {
     return ao;
 }
 
+Symmetry findSymmetry(const Mesh& m) {
+    Symmetry best;
+    if (m.idx.empty()) return best;
+    Bvh bvh(m);
+    Bounds b = boundsOf(m);
+    const float side = std::max({b.size().x, b.size().y, b.size().z});
+    // Points spread evenly over the area, not over the vertices.
+    std::vector<V3> pts;
+    double area = 0, run = 0;
+    auto corner = [&](size_t t, int k) { return m.pos[m.idx[t + size_t(k)]]; };
+    auto twice = [&](size_t t) { return double(length(cross(corner(t, 1) - corner(t, 0), corner(t, 2) - corner(t, 0)))); };
+    for (size_t t = 0; t < m.idx.size(); t += 3) area += twice(t);
+    const double step = std::max(area / 3000, 1e-30);
+    for (size_t t = 0; t < m.idx.size(); t += 3)
+        for (run += twice(t); run > step; run -= step) pts.push_back((corner(t, 0) + corner(t, 1) + corner(t, 2)) / 3.f);
+    if (pts.empty()) return best;
+    double shift = 0;
+    auto test = [&](double az, double off, size_t every) {
+        const float r = float(az * kPi / 180);
+        const V3 n{std::sin(r), 0, std::cos(r)}, mid = b.center() + n * float(off * side);
+        std::vector<float> d((pts.size() + every - 1) / every);
+        parallelFor(d.size(), 64, [&](size_t from, size_t to, int) {
+            for (size_t i = from; i < to; i++) {
+                V3 p = pts[i * every];
+                p = p - n * (2 * dot(p - mid, n));
+                d[i] = std::min(length(bvh.closest(p).point - p), 0.1f * side); // a raised arm must not decide alone
+            }
+        });
+        double s = 0;
+        for (float v : d) s += v;
+        s /= double(d.size()) * side;
+        if (s < best.gap) { best = {az, s}; shift = off; }
+    };
+    // The middle of the box is off when one side sticks out, and generated objects stand a little askew.
+    for (int az = 0; az < 180; az += 10)
+        for (int q = -3; q <= 3; q++) test(az, q * 0.02, 4);
+    for (double w = 5, o = 0.01; w > 0.3; w /= 2, o /= 2) {
+        const double az = best.azimuth, off = shift;
+        best.gap = 1;
+        for (int i = -1; i <= 1; i++)
+            for (int q = -1; q <= 1; q++) test(az + i * w, off + q * o, 1);
+    }
+    best.azimuth -= 180 * std::floor(best.azimuth / 180);
+    return best;
+}
+
+bool addMirroredViews(std::vector<ReferenceView>& views, const Mesh& m, Symmetry* found) {
+    Symmetry s = findSymmetry(m);
+    if (found) *found = s;
+    if (!s.good()) return false;
+    const size_t n = views.size();
+    for (size_t k = 0; k < n; k++) {
+        ReferenceView v = views[k];
+        for (int y = 0; y < v.image.h; y++) std::reverse(v.image.px.begin() + ptrdiff_t(y) * v.image.w, v.image.px.begin() + ptrdiff_t(y + 1) * v.image.w);
+        v.weight *= 0.05;
+        v.mirrorOf = int(k);
+        v.mirrorAzimuth = s.azimuth;
+        views.push_back(std::move(v));
+    }
+    return true;
+}
+
+std::vector<V3> surfaceColors(const Model& from, const std::vector<V3>& at) {
+    const Mesh& m = from.mesh;
+    const Image& tex = from.material.baseColorTex;
+    const bool textured = tex.w && !m.uv.empty();
+    if (m.idx.empty() || (m.col.empty() && !textured)) return {};
+    Bvh bvh(m);
+    std::vector<V3> o(at.size());
+    parallelFor(at.size(), 4096, [&](size_t b, size_t e, int) {
+        for (size_t i = b; i < e; i++) {
+            ClosestHit h = bvh.closest(at[i]);
+            V3 c = from.material.baseColor;
+            if (h.tri >= 0) {
+                const uint32_t* q = &m.idx[size_t(h.tri) * 3];
+                const float w[3] = {1 - h.u - h.v, h.u, h.v};
+                if (!m.col.empty()) c = c * (m.col[q[0]] * w[0] + m.col[q[1]] * w[1] + m.col[q[2]] * w[2]);
+                if (textured) {
+                    V2 t = m.uv[q[0]] * w[0] + m.uv[q[1]] * w[1] + m.uv[q[2]] * w[2];
+                    c = c * srgbToLinear(tex.sample((t.x - std::floor(t.x)) * float(tex.w), (t.y - std::floor(t.y)) * float(tex.h)).xyz());
+                }
+            }
+            o[i] = c;
+        }
+    });
+    return o;
+}
+
 float SurfaceColor::shading(const View& v, V3 n, float ao) const {
     auto y = harmonics(n);
     float s = 0;
@@ -209,7 +297,21 @@ void SurfaceColor::build(const Mesh& m, const std::vector<ReferenceView>& refs, 
         fo.azimuth = refs[k].azimuth;
         fo.elevation = refs[k].elevation;
         fo.verbose = false;
+        const int twin = refs[k].mirrorOf;
+        if (twin >= 0 && size_t(twin) < k) {
+            const FitCamera& c = views_[size_t(twin)].fit.cam;
+            fo.azimuth = 2 * refs[k].mirrorAzimuth - c.azimuth;
+            fo.elevation = c.elevation;
+            fo.elevationTolerance = std::min(fo.elevationTolerance, 10.0);
+        }
         vw.fit = fitCamera(m, refs[k].image, fo);
+        if (twin >= 0 && size_t(twin) < k) {
+            // The guess must fit about as well as the picture it was made from.
+            const double own = views_[size_t(twin)].fit.report.outlineDistance;
+            if (vw.fit.report.outlineDistance > 1.5 * own + 0.5) vw.share = 0;
+            vw.fit.report.doubtful = vw.share <= 0 && refs[k].weight > 0;
+            vw.fit.report.betterAzimuth = -1;
+        }
         if (fits) fits->push_back(vw.fit);
         const Image& im = refs[k].image;
         vw.lin = im;
@@ -461,24 +563,70 @@ void SurfaceColor::build(const Mesh& m, const std::vector<ReferenceView>& refs, 
     }
     if (regions_.empty()) { regions_.push_back({}); partSum.push_back({1, 1, 1}); partAll.push_back({1, 1, 1}); partLit.push_back(1); }
     const int nl = int(regions_.size());
+    // Borders between the final regions: how much of them is a gradual change of tone. A coat that
+    // turns from light to dark brown that way is one material, however different the two ends are.
+    struct Border { double len = 0, soft = 0; };
+    std::map<std::pair<int, int>, Border> borders;
+    for (size_t vi = 0; vi < views_.size(); vi++) {
+        const View& vw = views_[vi];
+        const Image& sf = soft[vi];
+        const int w = vw.lin.w, h = vw.lin.h, off = std::max(3, h / 250);
+        for (int y = off; y + off + 1 < h; y++)
+            for (int x = off; x + off + 1 < w; x++) {
+                size_t i = size_t(y) * size_t(w) + size_t(x);
+                if (vw.lab[i] == kNoRegion) continue;
+                for (size_t st : {size_t(1), size_t(w)}) {
+                    size_t j = i + st, o0 = i - size_t(off - 1) * st, o1 = j + size_t(off - 1) * st;
+                    if (vw.lab[j] == kNoRegion || vw.lab[j] == vw.lab[i]) continue;
+                    Border& t = borders[{std::min(vw.lab[i], vw.lab[j]), std::max(vw.lab[i], vw.lab[j])}];
+                    t.len++;
+                    if (vw.lin.px[o0].w < 0.5f || vw.lin.px[o1].w < 0.5f) continue;
+                    V3 p = sf.px[o0].xyz(), q = sf.px[o1].xyz();
+                    t.soft += materialDistance(feature(p), feature(q)) < 0.7 * opt.mergeDistance && std::fabs(std::log((luminance(p) + 0.01f) / (luminance(q) + 0.01f))) < 0.3f;
+                }
+            }
+    }
     for (RegionInfo& r : regions_) r.imageShare /= std::max(1.0, total);
     // Separate pieces of one material (two sleeves, two hands) share colour and detail.
     materials_ = 0;
     std::vector<int> big(static_cast<size_t>(nl));
     for (int l = 0; l < nl; l++) big[size_t(l)] = l;
     std::sort(big.begin(), big.end(), [&](int a, int b) { return regions_[size_t(a)].imageShare > regions_[size_t(b)].imageShare; });
-    std::vector<V3> matColor;
+    // A highlight adds the white of the lamp to the colour of the material: bright = a * dark + b.
+    auto glossOf = [](V3 bright, V3 dark) {
+        if (luminance(bright) < luminance(dark)) std::swap(bright, dark);
+        float mb = (bright.x + bright.y + bright.z) / 3, md = (dark.x + dark.y + dark.z) / 3;
+        V3 u = bright - V3{mb, mb, mb}, v = dark - V3{md, md, md};
+        float vv = dot(v, v), a = vv > 1e-9f ? dot(u, v) / vv : 0, b = mb - a * md;
+        return a > 0.4f && a < 3 && b > 0 && length(u - v * a) < 0.06f * mb && length(v) > 0.15f * md;
+    };
+    auto ratio = [](V3 p, V3 q) { float a = luminance(p), b = luminance(q); return std::max(a, b) / std::max(std::min(a, b), 1e-6f); };
+    std::vector<V3> partColor(static_cast<size_t>(nl));
+    std::vector<int> group(static_cast<size_t>(nl)); // regions joined by gradual borders
+    for (int l = 0; l < nl; l++) {
+        RegionInfo& r = regions_[size_t(l)];
+        r.shaded = !(partLit[size_t(l)] > 0.05 * r.imageShare * total);
+        partColor[size_t(l)] = r.shaded ? partAll[size_t(l)] / std::max(1.f, float(r.imageShare * total)) : partSum[size_t(l)] / float(partLit[size_t(l)]);
+        group[size_t(l)] = l;
+    }
+    auto leader = [&](int l) { while (group[size_t(l)] != l) l = group[size_t(l)] = group[size_t(group[size_t(l)])]; return l; };
+    for (auto& q : borders) {
+        size_t a = size_t(q.first.first), b = size_t(q.first.second);
+        if (regions_[a].shaded || regions_[b].shaded || q.second.len <= 12 || q.second.soft <= 0.4 * q.second.len || ratio(partColor[a], partColor[b]) >= 6) continue;
+        if (chromaDistance(partColor[a], partColor[b]) < 0.08f || glossOf(partColor[a], partColor[b])) group[size_t(leader(int(a)))] = leader(int(b));
+    }
+    std::vector<std::vector<V3>> tones; // per material: the colours of its lit and darker areas
+    std::vector<int> groupMaterial(static_cast<size_t>(nl), -1);
     for (int l : big) {
-        bool lit = partLit[size_t(l)] > 0.05 * regions_[size_t(l)].imageShare * total;
-        V3 c = lit ? partSum[size_t(l)] / float(partLit[size_t(l)]) : partAll[size_t(l)] / std::max(1.f, float(regions_[size_t(l)].imageShare * total));
-        regions_[size_t(l)].shaded = !lit;
-        int found = -1;
-        if (regions_[size_t(l)].imageShare > 0.003)
-            for (size_t k = 0; k < matColor.size() && found < 0; k++) {
-                float la = luminance(c), lb = luminance(matColor[k]);
-                if (chromaDistance(c, matColor[k]) < (lit ? 0.08f : 0.12f) && (!lit || std::max(la, lb) < 2.2f * std::min(la, lb))) found = int(k);
-            }
-        if (found < 0) { found = materials_++; matColor.push_back(c); }
+        const V3 c = partColor[size_t(l)];
+        const bool lit = !regions_[size_t(l)].shaded, counts = regions_[size_t(l)].imageShare > 0.003;
+        int& found = groupMaterial[size_t(leader(l))];
+        if (counts)
+            for (size_t k = 0; k < tones.size() && found < 0; k++)
+                for (V3 t : tones[k])
+                    if (chromaDistance(c, t) < (lit ? 0.08f : 0.12f) && (!lit || ratio(c, t) < 2.2f)) { found = int(k); break; }
+        if (found < 0) { found = materials_++; tones.push_back({c}); }
+        else if (lit && counts) tones[size_t(found)].push_back(c);
         regions_[size_t(l)].material = found;
     }
     // How each part and material borders on the outline and on other materials.
@@ -677,6 +825,49 @@ void SurfaceColor::build(const Mesh& m, const std::vector<ReferenceView>& refs, 
         });
         sn.swap(o);
     }
+    // The raw model often knows which material the hidden sides have, even when its colours are
+    // washed out. Learn how each material looks in the raw colours where a picture shows it, and
+    // how often that look leads back to the right material; useless colours get no say.
+    std::vector<V3> raw, rawLook(size_t(std::max(1, materials_)), V3{1e9f, 0, 0});
+    rawTrust_ = 0;
+    if (opt.rawColor.size() == nv && materials_ > 1) {
+        raw.resize(nv);
+        parallelFor(nv, 16384, [&](size_t b, size_t e, int) { for (size_t i = b; i < e; i++) raw[i] = feature(opt.rawColor[i]); });
+        std::vector<std::vector<uint32_t>> of(rawLook.size());
+        size_t all = 0;
+        for (size_t i = 0; i < nv; i++) if (seed[i] != kNoRegion) { of[size_t(mat(seed[i]))].push_back(uint32_t(i)); all++; }
+        for (size_t k = 0; k < of.size(); k++) {
+            if (of[k].size() < 20 || double(of[k].size()) < 0.003 * double(all)) continue;
+            std::vector<float> v(of[k].size());
+            for (int c = 0; c < 3; c++) {
+                for (size_t i = 0; i < v.size(); i++) v[i] = raw[of[k][i]][c];
+                std::nth_element(v.begin(), v.begin() + std::ptrdiff_t(v.size() / 2), v.end());
+                rawLook[k][c] = v[v.size() / 2];
+            }
+        }
+        double right = 0;
+        int kinds = 0;
+        for (size_t k = 0; k < of.size(); k++) {
+            if (rawLook[k].x > 1e8f) continue;
+            size_t ok = 0;
+            for (uint32_t i : of[k]) {
+                bool nearest = true;
+                for (size_t q = 0; q < rawLook.size() && nearest; q++) nearest = q == k || materialDistance(raw[i], rawLook[k]) < materialDistance(raw[i], rawLook[q]);
+                ok += nearest;
+            }
+            right += double(ok) / double(of[k].size());
+            kinds++;
+        }
+        if (kinds > 1) rawTrust_ = std::max(0.0, (right / kinds - 1.0 / kinds) / (1 - 1.0 / kinds));
+        if (rawTrust_ < 0.6) raw.clear(); // half right is worse than following the surface
+    }
+    // 0: the raw colour at vertex i speaks for material k, 1: clearly for another one.
+    auto rawAgainst = [&](size_t i, int k) {
+        float own = materialDistance(raw[i], rawLook[size_t(k)]), other = own;
+        if (own > 1e8f) return 0.f;
+        for (const V3& q : rawLook) other = std::min(other, materialDistance(raw[i], q));
+        return std::clamp((own - other) / 8, 0.f, 1.f);
+    };
     label_.assign(nv, kNoRegion);
     {
         struct Q { float d; uint32_t v; RegionId l; bool operator<(const Q& o) const { return d > o.d; } };
@@ -705,6 +896,7 @@ void SurfaceColor::build(const Mesh& m, const std::vector<ReferenceView>& refs, 
                     if (unseenCost > 1.2f && !behind.empty() && behind[o] >= 0 && (behind[o] & 0xffff) != mat(q.l) && (behind[o] >> 16) != mat(q.l)) spread *= 3;
                 }
                 float disagree = hint[o] != kNoRegion && differ(hint[o], q.l) ? 5.f : 1.f;
+                if (!raw.empty() && best[o] <= 0.05f) disagree *= 1 + 12 * float(rawTrust_) * rawAgainst(o, mat(q.l));
                 float c = len * spread * disagree * (1 + 3.f * valley + 0.05f * ridge);
                 if (q.d + c < dist[o]) { dist[o] = q.d + c; pq.push({dist[o], o, q.l}); }
             }
@@ -909,6 +1101,26 @@ void SurfaceColor::build(const Mesh& m, const std::vector<ReferenceView>& refs, 
                 float r = clampf((luminance(a) + 0.002f) / (luminance(b) + 0.002f), 0.6f, 1.5f);
                 d.ratio[size_t(y * bs + x)] = V3{r, r, r};
             }
+        // A weave or a grain varies within a few pixels everywhere. A tile with one crease, vein
+        // or lock of hair in it has most of its contrast in a few wide spots, and repeating those
+        // looks like a skin disease: such tiles are weakened.
+        const int rb = std::max(1, bs / 10);
+        std::vector<float> wide(d.ratio.size());
+        double v0 = 0, v1 = 0;
+        for (int y = 0; y < bs; y++)
+            for (int x = 0; x < bs; x++) {
+                float s = 0;
+                int c = 0;
+                for (int q = std::max(0, y - rb); q <= std::min(bs - 1, y + rb); q++)
+                    for (int p = std::max(0, x - rb); p <= std::min(bs - 1, x + rb); p++) { s += d.ratio[size_t(q * bs + p)].x - 1; c++; }
+                float f = d.ratio[size_t(y * bs + x)].x - 1;
+                v0 += f * f;
+                v1 += double(s / float(c)) * double(s / float(c));
+            }
+        double share = v0 > 0 ? v1 / v0 : 0;
+        // Measured: linen, straw and wood 0.03 to 0.19, skin 0.29, hair and hooves 0.5 to 0.9.
+        const float keep = clampf(float(0.30 - share) / 0.10f, 0, 1);
+        for (V3& r : d.ratio) r = V3{1, 1, 1} + (r - V3{1, 1, 1}) * keep;
     }
 
     // ---- albedo of unseen vertices: screened diffusion inside each region

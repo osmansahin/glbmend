@@ -126,6 +126,8 @@ def _mesh(vertices, faces) -> _Handle:
 class View:
     """RGBA picture (uint8, alpha masks the object) and its approximate direction in degrees.
 
+    An `azimuth` of `float("nan")` lets the fit search for the direction.
+
     `weight` is the share against other views that see the same spot; 0 ignores the colours.
     """
 

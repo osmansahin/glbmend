@@ -9,6 +9,7 @@
 #include "mk/repair.hpp"
 #include "mk/scene.hpp"
 #include <chrono>
+#include <cmath>
 #include <cstdio>
 #include <functional>
 #include <map>
@@ -141,6 +142,7 @@ static void printRepair(const RepairReport& r) {
     std::printf("repair: %zu triangles, genus %lld, %s, nonmanifold vertices %zu\n", r.after.triangles, (2 * (long long)r.after.components - r.after.euler) / 2, r.after.explain().c_str(), r.after.nonManifoldVertices);
     std::printf("deviation (%% of longest side): repaired to input mean %.4f p95 %.4f p99 %.4f max %.4f; visible input to repaired mean %.4f p95 %.4f p99 %.4f\n",
                 r.devMean * 100, r.devP95 * 100, r.devP99 * 100, r.devMax * 100, r.covMean * 100, r.covP95 * 100, r.covP99 * 100);
+    if (r.newSurfaceShare > 0.1 && r.newSurfaceShare <= 0.5) std::printf("note: closing openings made %.0f %% of the surface; for openwork, wicker or foliage try --hole 0\n", r.newSurfaceShare * 100);
     if (r.newSurfaceShare > 0.5) std::printf("warning: most of the result does not follow the input surface; check it by eye\n");
     std::printf("repair time %.1f s\n", r.seconds);
 }
@@ -164,16 +166,21 @@ static int cmdRepair(const Args& a) {
 
 static void printFit(const FitReport& r, const FitCamera& c) {
     std::printf("camera: azimuth %.2f elevation %.2f roll %.2f distance %.3f fov %.1f deg\n", c.azimuth, c.elevation, c.roll, c.distance, c.fovDegrees());
-    std::printf("silhouette IoU: bounding box fit %.4f, camera fit %.4f, with elastic correction %.4f\n", r.iouBefore, r.iouCamera, r.iouAfter);
+    std::printf("silhouette IoU: bounding box fit %.4f, camera fit %.4f, with elastic correction %.4f; outlines %.2f %% apart\n", r.iouBefore, r.iouCamera, r.iouAfter, r.outlineDistance);
     std::printf("colour edge distance (%% of picture height): %.3f, %.3f, %.3f; elastic shift mean %.1f px, max %.1f px\n", r.edgeBefore, r.edgeCamera, r.edgeAfter, r.meanWarp, r.maxWarp);
+    if (r.doubtful) {
+        std::fprintf(stderr, "warning: the picture does not match the model from azimuth %.0f (the outlines are %.1f %% of its size apart); its colours may land in the wrong place\n", c.azimuth, r.outlineDistance);
+        if (r.betterAzimuth >= 0) std::fprintf(stderr, "warning: azimuth %.0f fits better, try that or leave the azimuth out\n", r.betterAzimuth);
+    }
+    if (r.rivalAzimuth >= 0) std::printf("note: azimuth %.0f fits almost as well; give the azimuth if the colours are on the wrong side\n", r.rivalAzimuth);
 }
-// align model.glb reference.png --azimuth 270 [--overlay out.png]
+// align model.glb reference.png [--azimuth 270] [--overlay out.png]
 static int cmdAlign(const Args& a) {
     if (a.pos.size() < 2) throw std::runtime_error("align needs model.glb reference.png");
     Model m = loadGlb(a.pos[0]);
     Image ref = loadImage(a.pos[1]);
     FitOptions o;
-    o.azimuth = a.num("azimuth", 270);
+    o.azimuth = a.has("azimuth") ? a.num("azimuth", 270) : std::nan("");
     o.elevation = a.num("elevation", 0);
     o.elevationTolerance = a.num("elevation-tolerance", o.elevationTolerance);
     o.azimuthTolerance = a.num("azimuth-tolerance", o.azimuthTolerance);
@@ -189,7 +196,7 @@ static int cmdAlign(const Args& a) {
     return 0;
 }
 
-// --view-image file,azimuth[,elevation[,weight]] (repeatable)
+// --ref file[,azimuth|auto[,elevation[,weight]]] (repeatable); without an azimuth the direction is searched for
 static std::vector<ReferenceView> referenceViews(const Args& a) {
     std::vector<ReferenceView> r;
     for (auto& s : a.all("ref")) {
@@ -201,13 +208,14 @@ static std::vector<ReferenceView> referenceViews(const Args& a) {
         v.image = loadImage(p.at(0));
         std::string problem = maskProblem(v.image);
         if (!problem.empty()) throw std::runtime_error(p[0] + ": " + problem);
-        if (p.size() > 1) v.azimuth = number("--ref azimuth", p[1]);
+        v.azimuth = std::nan("");
+        if (p.size() > 1 && p[1] != "auto") v.azimuth = number("--ref azimuth", p[1]);
         if (p.size() > 2) v.elevation = number("--ref elevation", p[2]);
         if (p.size() > 3) v.weight = number("--ref weight", p[3]);
         if (v.weight < 0) throw std::runtime_error("--ref weight must not be negative");
         r.push_back(std::move(v));
     }
-    if (r.empty()) throw std::runtime_error("at least one --ref image,azimuth is needed");
+    if (r.empty()) throw std::runtime_error("at least one --ref image is needed");
     return r;
 }
 static ColorOptions colorOptions(const Args& a) {
@@ -223,7 +231,7 @@ static ColorOptions colorOptions(const Args& a) {
     return o;
 }
 static void printRegions(const SurfaceColor& c) {
-    std::printf("colour: %.1f %% of the surface is seen by the references\n", c.seenShare() * 100);
+    std::printf("colour: %.1f %% of the surface is seen by the references; raw colours tell the materials apart by %.0f %%\n", c.seenShare() * 100, c.rawColorTrust() * 100);
     for (size_t i = 0; i < c.regions().size(); i++) {
         auto& r = c.regions()[i];
         V3 s = linearToSrgb(r.color) * 255.f;
@@ -324,7 +332,7 @@ static int cmdFinish(const Args& a) {
     createParentFolder(a.pos[1]);
     const BakeOptions baking = bakeOptions(a);
     const RepairOptions repairing = repairOptions(a);
-    const ColorOptions colouring = colorOptions(a);
+    ColorOptions colouring = colorOptions(a);
     std::vector<Lod> lods = lodList(a);
     auto views = referenceViews(a);
     Model in = loadGlb(a.pos[0]);
@@ -339,10 +347,20 @@ static int cmdFinish(const Args& a) {
     }
     clean.col.clear();
     computeNormals(clean);
+    if (!a.has("no-raw-color")) colouring.rawColor = surfaceColors(in, clean.pos);
+    const size_t given = views.size();
+    if (a.has("mirror")) {
+        Symmetry s;
+        if (addMirroredViews(views, clean, &s)) std::printf("mirror: the two halves are %.2f %% apart (plane towards azimuth %.0f), the pictures are used for both\n", s.gap * 100, s.azimuth);
+        else std::fprintf(stderr, "warning: --mirror ignored, the model is not symmetric (its halves are %.1f %% apart)\n", s.gap * 100);
+    }
     SurfaceColor color;
     std::vector<FitResult> fits;
     color.build(clean, views, colouring, &fits);
-    for (auto& f : fits) printFit(f.report, f.cam);
+    for (size_t i = 0; i < fits.size(); i++) {
+        if (i >= given && fits[i].report.doubtful) std::fprintf(stderr, "warning: the mirrored picture does not fit the other half and is not used\n");
+        else printFit(fits[i].report, fits[i].cam);
+    }
     printRegions(color);
     std::string js = "{\n  \"input_triangles\": " + std::to_string(in.mesh.triangleCount()) + ",\n  \"repaired_triangles\": " + std::to_string(clean.triangleCount()) +
                      ",\n  \"repaired_watertight\": " + (rr.after.watertight() ? "true" : "false") + ",\n  \"topology\": \"" + rr.after.explain() + "\"";
@@ -352,7 +370,7 @@ static int cmdFinish(const Args& a) {
     js += ",\n  \"views\": [";
     for (size_t i = 0; i < fits.size(); i++) {
         auto& f = fits[i];
-        std::snprintf(buf, sizeof buf, "%s\n    {\"azimuth\": %.3f, \"elevation\": %.3f, \"roll\": %.3f, \"fov\": %.2f, \"distance\": %.4f, \"iou_bbox\": %.4f, \"iou_camera\": %.4f, \"iou_elastic\": %.4f}", i ? "," : "", f.cam.azimuth, f.cam.elevation, f.cam.roll, f.cam.fovDegrees(), f.cam.distance, f.report.iouBefore, f.report.iouCamera, f.report.iouAfter);
+        std::snprintf(buf, sizeof buf, "%s\n    {\"azimuth\": %.3f, \"elevation\": %.3f, \"roll\": %.3f, \"fov\": %.2f, \"distance\": %.4f, \"iou_bbox\": %.4f, \"iou_camera\": %.4f, \"iou_elastic\": %.4f, \"outline_distance_percent\": %.3f, \"doubtful\": %s}", i ? "," : "", f.cam.azimuth, f.cam.elevation, f.cam.roll, f.cam.fovDegrees(), f.cam.distance, f.report.iouBefore, f.report.iouCamera, f.report.iouAfter, f.report.outlineDistance, f.report.doubtful ? "true" : "false");
         js += buf;
     }
     js += "\n  ],\n  \"outputs\": [";
@@ -454,7 +472,7 @@ int main(int argc, char** argv) {
         return argc < 2 ? 0 : 2;
     }
     // Options that stand alone; every other one takes the argument that follows it.
-    static const std::set<std::string> switches = {"mark", "no-edges", "no-elastic", "no-rug", "show-regions"};
+    static const std::set<std::string> switches = {"mark", "no-edges", "mirror", "no-elastic", "no-raw-color", "no-rug", "show-regions"};
     Args a;
     double t0 = now();
     try {

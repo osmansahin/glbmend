@@ -31,7 +31,7 @@ struct Warp {
 };
 
 struct FitOptions {
-    double azimuth = 270, elevation = 0;
+    double azimuth = 270, elevation = 0; // an azimuth that is not a number is searched for
     double azimuthTolerance = 15, elevationTolerance = 25; // degrees the fit may move freely
     bool edges = true;
     bool elastic = true;
@@ -42,6 +42,10 @@ struct FitReport {
     double iouBefore = 0, iouCamera = 0, iouAfter = 0;
     double edgeBefore = 0, edgeCamera = 0, edgeAfter = 0; // mean distance of colour edges to model edges, % of picture height
     double meanWarp = 0, maxWarp = 0;                      // pixels
+    double outlineDistance = 0; // mean distance between the two outlines after the camera fit, % of the object's size in the picture
+    bool doubtful = false;     // the silhouettes do not agree: probably a wrong direction or another object
+    double betterAzimuth = -1; // when doubtful: a direction that fits clearly better, or -1
+    double rivalAzimuth = -1;  // after a search: another direction that fits almost as well, or -1
 };
 
 struct FitResult {

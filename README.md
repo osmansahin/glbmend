@@ -1,4 +1,4 @@
-# glbmend (working name)
+# glbmend
 
 Turns the raw output of image-to-3D models into a clean, textured GLB on the CPU, with permissively licensed code only.
 
@@ -6,12 +6,17 @@ Models of the TRELLIS family produce very good shapes, but the raw meshes have p
 
 - **Repair**: one closed, manifold surface. Fingers and folds stay on the original surface.
 - **Camera fit**: finds the perspective camera of the reference picture.
-- **Colour**: projects one or more pictures, completes unseen sides material by material.
+- **Colour**: projects one or more pictures, uses them for both halves of a symmetric object, completes the rest material by material.
 - **Bake**: fewer triangles, UVs, base colour, normal map, occlusion/roughness/metallic.
 - **Scene**: a small renderer with soft shadow and ambient occlusion, PNG frames and MP4.
 - **Rasteriser**: usable on its own (`mk/raster.hpp`): triangle, barycentrics and depth per pixel. Not differentiable.
 
 No GPU, no Python and no external libraries are needed to build or run the tool.
+
+![Chair, horse, man, lantern and boot: picture, raw model, result](docs/images/gallery-1.jpg)
+![Toy train, basket, sitting figure, ewer and plant: picture, raw model, result](docs/images/gallery-2.jpg)
+
+Each row shows the picture, the raw model from two sides, and the result from three sides. [How these were made](#the-ten-examples).
 
 ## Build
 
@@ -26,32 +31,59 @@ ctest --test-dir build
 ## Use
 
 ```
-glbmend finish raw.glb out/name --ref front.png,270 --lod 150000,2048 --lod 20000,1024
+glbmend finish raw.glb out/name --ref front.png --mirror --lod 150000,2048 --lod 20000,1024
 ```
 
-`--ref file,azimuth[,elevation[,weight]]` may be repeated for side and back views. The picture needs an alpha channel that masks the object; a photo with its background is refused. A weight sets the share of a view where several views see the same spot; 0 only finds its camera and ignores its colours. The azimuth is approximate: 270 is the glTF front (+Z), 0 the +X side, 90 the back. If the picture looks down on the object, give the elevation as well and narrow the search, for example `--ref jug.png,270,15 --elevation-tolerance 2`.
+`--ref file[,azimuth[,elevation[,weight]]]` may be repeated for side and back views. Without an azimuth the tool searches for the side of the model that the picture shows; when a picture fits badly it says so. The picture needs an alpha channel that masks the object; a photo with its background is refused. A weight sets the share of a view where several views see the same spot; 0 only finds its camera and ignores its colours. A given azimuth is approximate: 270 is the glTF front (+Z), 0 the +X side, 90 the back. Give it for objects that look alike from the front and the back. If the picture looks down on the object, give the elevation as well and narrow the search, for example `--ref jug.png,270,15 --elevation-tolerance 2`.
 
 | Command | Purpose |
 |---|---|
 | `finish in.glb prefix` | whole pipeline, writes one file such as `prefix-150k.glb` for every `--lod triangles,texture` (`150000` and `150k` mean the same) and `prefix-report.json`; levels with equal triangle counts are named `prefix-20k-2048.glb` |
-| `repair in.glb out.glb` | only the surface; `--res 512 --hole 0.02 --flake 0.0085` |
+| `repair in.glb out.glb` | only the surface; `--res 512 --hole 0.02 --flake 0.0085`; use `--hole 0` for openwork, wicker and foliage |
 | `align model.glb ref.png` | only the camera; `--overlay file.png` shows the fit |
 | `color clean.glb out.glb` | vertex colours, for inspection |
 | `scene model.glb folder` | turntable; `--add other.glb,x,z,height,yaw` |
 | `panel model.glb out.png` | contact sheet of several views |
 | `info file.glb` | topology report |
 
-Useful options of `finish`: `--delight 0..1`, `--detail 0..1`, `--roughness`, `--metallic`, `--material r,g,b,roughness,metallic` (repeatable; each entry applies to the one material with the closest colour), `--threads n`.
+Useful options of `finish`: `--mirror` uses the picture for the other half of a symmetric object as well (it is ignored when the shape or the fit says no; leave it out when there is lettering), `--hole 0` for objects that are meant to have holes, `--delight 0..1`, `--detail 0..1`, `--roughness`, `--metallic`, `--material r,g,b,roughness,metallic` (repeatable; each entry applies to the one material with the closest colour), `--threads n`.
 
 From C or other languages use `mk/capi.h`. `python/` holds a small ctypes package that takes and returns NumPy arrays; see `python/examples/finish_arrays.py`.
+
+## The ten examples
+
+```
+glbmend finish raw.glb out/name --ref picture.png --mirror --lod 150000,2048 --lod 20000,1024
+```
+
+| Object | More options |
+|---|---|
+| lantern | `--hole 0 --metallic 0.9 --roughness 0.4` |
+| ewer | `--metallic 0.9 --roughness 0.42` |
+| boot, train | `--roughness 0.5`, `--roughness 0.45` |
+| plant | `--hole 0` |
+| chair, horse, man, basket, sitting figure | none |
+
+- The pictures are generated, not photographs, and show no real person.
+- The raw models come from the first TRELLIS image-large model (MIT weights) at its default settings, without its own colour and texture stage; that is why they look pale. All use seed 42 except the train, whose first try gave two trains grown into each other.
+- No direction was given. The tool found the side that the picture shows, and wrote a note for the lantern, the basket and the plant, which look alike from several sides.
+- `--mirror` was refused by the tool where it does not fit: the pose of the man is not symmetric.
+- All ten are watertight at both levels. The light level reached 20,000 triangles for eight of them; the plant stopped at 25,000 and the lantern, with more than 300 openings, at 30,000.
+- One model with one level takes about two minutes on a 16 core laptop.
+- Weak spots worth knowing: the shirt of the man turns into trousers too high at the back, the rim of the pot is green behind, some leaf tips take the colour of the pot, the trousers of the sitting figure have a ragged border at the side, and the backs of the lantern and the basket carry a made up pattern.
 
 ## Limits
 
 - Unseen sides are a plausible guess. Add a back view when it matters.
 - Holes wider than `--hole` that lead into a cavity stay open; a vessel keeps its mouth.
 - Repaired thin parts are at least about two grid cells thick.
+- Openings narrower than twice `--hole` count as damage. The tool prints a note when closing them made much of the surface.
 - Small parts that differ between model and picture, such as fingers, can receive a neighbour's colours. Several cameras then fit almost equally well, and a tiny change of the input may pick another one.
 - Draco and meshopt compressed files must be decompressed first.
 - Highlights and deep folds painted into the picture are only partly removed.
 
 Licence: MIT. Third-party code: [THIRD_PARTY.md](THIRD_PARTY.md). Methods and papers: [docs/ALGORITHMS.md](docs/ALGORITHMS.md). [Türkçe özet](README.tr.md).
+
+---
+
+*For Seval.*
