@@ -30,9 +30,15 @@ struct Topology {
     double volume = 0, area = 0;
     long long euler = 0;
     bool watertight() const { return triangles > 0 && boundaryEdges == 0 && nonManifoldEdges == 0 && misorientedEdges == 0; }
+    // Watertight, and no two parts touch in a single point. (Parts that pass through each other are not looked for.)
+    bool closedManifold() const { return watertight() && nonManifoldVertices == 0; }
     std::string explain() const;
 };
 Topology analyzeTopology(const Mesh& m);
+// Separates surfaces that touch only in one vertex: every part but the largest gets its own copy, moved
+// a little into that part. Returns the number of such vertices; when there are any, vertices with equal
+// positions become one, and only positions, normals and colours are kept.
+size_t splitPinchedVertices(Mesh& m);
 
 // Merge vertices with identical positions (attributes of the first occurrence are kept).
 // `newIndex` (optional) receives the merged index of every vertex.

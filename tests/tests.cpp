@@ -4,6 +4,7 @@
 #include "mk/bvh.hpp"
 #include "mk/camera.hpp"
 #include "mk/color.hpp"
+#include "mk/files.hpp"
 #include "mk/glb.hpp"
 #include "mk/parallel.hpp"
 #include "mk/raster.hpp"
@@ -547,11 +548,11 @@ static void testRepeatable() {
 }
 
 // Front picture of any mesh with a near-orthographic camera that suits its size.
-static ReferenceView frontPicture(const Mesh& m, const std::function<V4(V3)>& paint, double azimuth = 270) {
+static ReferenceView frontPicture(const Mesh& m, const std::function<V4(V3)>& paint, double azimuth = 270, double elevation = 0) {
     Bounds b = boundsOf(m);
     double s = std::max({b.size().x, b.size().y, b.size().z});
     FitCamera cam;
-    cam.azimuth = azimuth; cam.distance = 5 * s; cam.w = cam.h = 400; cam.scale = 280 / s; cam.cx = cam.cy = 200;
+    cam.azimuth = azimuth; cam.elevation = elevation; cam.distance = 5 * s; cam.w = cam.h = 400; cam.scale = 280 / s; cam.cx = cam.cy = 200;
     cam.target = D3(b.center());
     std::vector<V4> clip;
     for (V3 p : m.pos) clip.push_back(cam.clipMatrix().mul(p));
@@ -559,6 +560,7 @@ static ReferenceView frontPicture(const Mesh& m, const std::function<V4(V3)>& pa
     rasterize(clip.data(), clip.size(), m.idx.data(), m.triangleCount(), 400, 400, rb);
     ReferenceView v;
     v.azimuth = azimuth;
+    v.elevation = elevation;
     v.image = Image(400, 400, {0, 0, 0, 0});
     for (size_t i = 0; i < rb.tri.size(); i++) if (rb.tri[i] >= 0) v.image.px[i] = paint(interpolate(rb, i, m.pos, m.idx.data()));
     return v;
@@ -1036,6 +1038,309 @@ static void testForeignGlb() {
     }
 }
 
+// Bowls whose wall is thinner than a grid cell, or a little thicker, keep a wall without holes and an open mouth.
+static void testThinWalls() {
+    const int res = 128;
+    for (float cells : {0.5f, 1.f, 2.f})
+        for (V3 shift : {V3{0, 0, 0}, V3{0.31f, 0.47f, 0.13f}, V3{0.5f, 0.77f, 0.62f}}) {
+            const float wall = cells / float(res);
+            Mesh m = shell(256, 128, 0.5f, 0.5f - wall, [](V3 p) { return p.y > 0.02f; });
+            append(m, sphere(8, 6, 0.003f, {0.5f + shift.x / float(res), 0.3f, 0})); // moves the grid, dropped as a crumb
+            for (V3& p : m.pos) p = p + shift / float(res);
+            RepairReport r;
+            Mesh o = repairMesh(m, quiet(res), &r);
+            Bvh bvh(o);
+            int all = 0, lost = 0;
+            double off = 0;
+            V3 c = shift / float(res);
+            for (int j = 1; j < 45; j++)
+                for (int i = 0; i < 180; i++) {
+                    float t = float(kPi) / 2 * float(j) / 48, p = 2 * float(kPi) * (float(i) + 0.3f) / 180;
+                    V3 d{std::sin(t) * std::cos(p), std::cos(t), std::sin(t) * std::sin(p)};
+                    RayHit h = bvh.raycast(c + d * 2.f, -d);
+                    all++;
+                    if (h.tri < 0 || h.t > 1.56f) lost++;
+                    else off = std::max(off, std::fabs(h.t - 1.5));
+                }
+            RayHit up = bvh.raycast(c + V3{0.02f, -1, 0.03f}, {0, 1, 0});
+            std::printf("  wall of %.1f cells: %d of %d rays fall through, radial error %.4f, genus %lld\n", cells, lost, all, off, 1 - r.after.euler / 2);
+            CHECK(lost == 0);
+            CHECK(r.after.closedManifold() && r.after.components == 1 && r.after.euler == 2);
+            CHECK(up.tri >= 0 && up.t > 1.4f); // through the mouth to the inner side of the top
+            CHECK(off < 1.0 / res);
+        }
+}
+
+// Two solids that touch in one point have closed edges everywhere, and still are not a clean surface.
+static void testTouchingParts() {
+    Mesh m;
+    m.pos = {{0, 0, 0}, {1, 0, 0}, {0, 1, 0}, {0, 0, 1}, {-1, 0, 0}, {0, -1, 0}, {0, 0, -1}};
+    m.idx = {0, 2, 1, 0, 1, 3, 0, 3, 2, 1, 2, 3, 0, 4, 5, 0, 6, 4, 0, 5, 6, 4, 6, 5};
+    Topology t = analyzeTopology(m);
+    CHECK(t.watertight() && t.nonManifoldVertices == 1 && t.components == 1 && !t.closedManifold());
+    Mesh n = m;
+    CHECK(splitPinchedVertices(n) == 1);
+    t = analyzeTopology(n);
+    CHECK(t.closedManifold() && t.components == 2 && t.triangles == 8 && t.vertices == 8);
+    NEAR(t.volume, analyzeTopology(m).volume, 0.02);
+    // The same with a separate copy of the point for every triangle.
+    Mesh s;
+    for (uint32_t i : m.idx) { s.idx.push_back(uint32_t(s.pos.size())); s.pos.push_back(m.pos[i]); }
+    CHECK(splitPinchedVertices(s) == 1 && analyzeTopology(s).closedManifold());
+    Mesh ball = sphere(24, 12, 0.5f);
+    const auto before = ball.idx;
+    CHECK(splitPinchedVertices(ball) == 0 && ball.idx == before);
+    CHECK(analyzeTopology(ball).closedManifold());
+}
+
+// The two faces of a wall that is thinner than the simplification error keep their own details.
+static void testThinWallBake() {
+    Mesh m = shell(256, 128, 0.5f, 0.4985f, [](V3 p) { return p.y > 0.02f; });
+    computeNormals(m);
+    BakeOptions bo;
+    bo.triangles = 1200;
+    bo.texture = 256;
+    bo.verbose = false;
+    Model o = bakeModel(m, nullptr, bo);
+    // Look at the middle of every triangle away from the sharp rim.
+    size_t turned = 0, all = 0;
+    for (size_t t = 0; t < o.mesh.idx.size(); t += 3) {
+        const uint32_t* q = &o.mesh.idx[t];
+        if ((o.mesh.pos[q[0]].y + o.mesh.pos[q[1]].y + o.mesh.pos[q[2]].y) / 3 < 0.08f) continue;
+        V2 uv = (o.mesh.uv[q[0]] + o.mesh.uv[q[1]] + o.mesh.uv[q[2]]) * (1 / 3.f);
+        turned += o.material.normalTex.sample(uv.x * 256, uv.y * 256).z < 0.6f;
+        all++;
+    }
+    std::printf("  normals of the other face: %zu of %zu triangles\n", turned, all);
+    CHECK(all > 500 && turned == 0);
+}
+
+// Half a fruit from above: from below its outline is nearly the same.
+static void testPictureFromAbove() {
+    Mesh m = sphere(96, 48, 1);
+    for (V3& p : m.pos) p = {p.x * 0.5f, std::min(p.y, 0.f) * 0.33f, p.z * 0.36f}; // the upper half collapses to the cut
+    m = weldPositions(m);
+    append(m, sphere(24, 12, 0.05f, {0.12f, 0.02f, 0.04f}));
+    computeNormals(m);
+    FitCamera cam;
+    cam.azimuth = 290; cam.elevation = 52; cam.distance = 3; cam.w = cam.h = 512; cam.scale = 420; cam.cx = cam.cy = 256;
+    cam.target = D3(boundsOf(m).center());
+    std::vector<V4> clip;
+    for (V3 p : m.pos) clip.push_back(cam.clipMatrix().mul(p));
+    RasterBuffer rb;
+    rasterize(clip.data(), clip.size(), m.idx.data(), m.triangleCount(), 512, 512, rb);
+    Image im(512, 512, {0, 0, 0, 0});
+    for (size_t i = 0; i < rb.tri.size(); i++) {
+        if (rb.tri[i] < 0) continue;
+        V3 p = interpolate(rb, i, m.pos, m.idx.data());
+        im.px[i] = p.y > 0.005f ? V4{0.5f, 0.25f, 0.1f, 1} : p.y > -0.005f ? V4{0.9f, 0.85f, 0.5f, 1} : V4{0.25f, 0.45f, 0.15f, 1};
+    }
+    FitOptions fo;
+    fo.verbose = false;
+    fo.elastic = false;
+    fo.azimuth = fo.elevation = std::nan("");
+    FitResult r = fitCamera(m, im, fo);
+    std::printf("  from above: azimuth %.1f, elevation %.1f, IoU %.4f\n", r.cam.azimuth, r.cam.elevation, r.report.iouCamera);
+    NEAR(r.cam.elevation, 52, 5);
+    CHECK(r.report.iouCamera > 0.97 && !r.report.fromBelow);
+    // A given elevation counts, 0 as well.
+    fo.elevation = 0;
+    CHECK(std::fabs(fitCamera(m, im, fo).cam.elevation) < 30);
+}
+
+// Half a melon seen from above: the pale cut face reaches the outline at the back, the rind shows
+// at the front only. Behind the rim the rind goes on, because everything that looks down is rind.
+static void testHiddenSideFollowsTheProfile() {
+    Mesh m = sphere(192, 96, 1);
+    for (V3& p : m.pos) p = {p.x * 0.5f, std::min(p.y, 0.f) * 0.45f, p.z * 0.5f};
+    m = weldPositions(m);
+    computeNormals(m);
+    const ReferenceView v = frontPicture(m, [](V3 p) { return p.y > -0.004f ? V4{0.93f, 0.89f, 0.68f, 1} : V4{0.78f, 0.5f, 0.12f, 1}; }, 290, 55);
+    SurfaceColor c;
+    c.build(m, {v}, quietColor());
+    const auto col = c.vertexColors();
+    size_t rind = 0, below = 0, face = 0, top = 0;
+    for (size_t i = 0; i < col.size(); i++) {
+        const bool orange = col[i].x > 3 * col[i].z;
+        if (m.pos[i].y < -0.06f) { below++; rind += orange; }
+        else if (m.pos[i].y > -1e-6f && std::hypot(m.pos[i].x, m.pos[i].z) < 0.45f) { top++; face += !orange; }
+    }
+    std::printf("  melon: %.3f of the outside is rind, %.3f of the cut face is not\n", double(rind) / double(below), double(face) / double(std::max<size_t>(1, top)));
+    CHECK(double(rind) > 0.97 * double(below));
+    CHECK(top > 0 && double(face) > 0.97 * double(top));
+}
+
+// The bright middle of a belly borders on the dark stand and on darker parts of its own metal. It
+// is no print on the stand and must be free to spread.
+static void testBrightMiddleIsNoPrint() {
+    Mesh m = sphere(160, 80, 0.5f);
+    computeNormals(m);
+    SurfaceColor c;
+    c.build(m, {frontPicture(m, [](V3 p) {
+        if (p.y < -0.2f) return V4(linearToSrgb(V3{0.045f, 0.044f, 0.043f}), 1);
+        return V4(linearToSrgb(p.x * p.x + (p.y + 0.08f) * (p.y + 0.08f) < 0.04f ? V3{0.27f, 0.195f, 0.125f} : V3{0.16f, 0.1f, 0.05f}), 1);
+    })}, quietColor());
+    double most = 0;
+    for (auto& r : c.regions()) if (r.imageShare > 0.04) most = std::max(most, r.spreadCost);
+    CHECK(c.regions().size() > 2);
+    CHECK(most < 12);
+}
+
+// How far the tone of the seen side fades into the hidden one is a matter of size, not of triangles.
+static void testFadeDoesNotDependOnTheMesh() {
+    auto coloured = [&](int nu) {
+        Model o;
+        o.mesh = sphere(nu, nu / 2, 0.5f);
+        computeNormals(o.mesh);
+        ColorOptions co = quietColor();
+        co.detail = 0;
+        SurfaceColor c;
+        c.build(o.mesh, {frontPicture(o.mesh, [](V3 p) { return V4(linearToSrgb(V3{0.3f, 0.2f, 0.12f} * (1 + 1.6f * p.x)), 1); })}, co);
+        o.mesh.col = c.vertexColors();
+        return o;
+    };
+    const Model coarse = coloured(96), fine = coloured(384);
+    const std::vector<V3> there = surfaceColors(fine, coarse.mesh.pos);
+    double off = 0;
+    size_t n = 0;
+    for (size_t i = 0; i < there.size(); i++)
+        if (coarse.mesh.pos[i].z < -0.05f) { off += std::fabs(std::log(luminance(there[i]) / luminance(coarse.mesh.col[i]))); n++; }
+    std::printf("  fade: %.4f apart between 9 thousand and 147 thousand triangles\n", off / double(n));
+    CHECK(off / double(n) < 0.02);
+}
+
+// Clouds in the hue of a material go on where no picture looks; folds, which only change the
+// lightness, are not repeated as stains.
+static void testCloudedMaterials() {
+    Mesh m = sphere(240, 120, 0.5f);
+    computeNormals(m);
+    auto spread = [&](bool hue, double detail) { // standard deviation of log blue : green, seen and hidden
+        ColorOptions co = quietColor();
+        co.detail = detail;
+        SurfaceColor c;
+        c.build(m, {frontPicture(m, [&](V3 p) {
+            const float w = std::exp(0.25f * std::sin(38 * p.x + 5 * p.z) * std::sin(41 * p.y + 1));
+            return V4(linearToSrgb(hue ? V3{0.5f, 0.38f, 0.25f * w} : V3{0.5f, 0.38f, 0.25f} * w), 1);
+        })}, co);
+        const auto col = c.vertexColors();
+        std::array<double, 2> out{};
+        for (int side = 0; side < 2; side++) {
+            double s = 0, s2 = 0, n = 0;
+            for (size_t i = 0; i < col.size(); i++) {
+                if (side ? m.pos[i].z > -0.15f : m.pos[i].z < 0.25f) continue;
+                const double q = std::log(col[i].z / col[i].y);
+                s += q; s2 += q * q; n++;
+            }
+            out[size_t(side)] = std::sqrt(std::max(0.0, s2 / n - s / n * (s / n)));
+        }
+        return out;
+    };
+    const auto clouds = spread(true, 1), off = spread(true, 0), folds = spread(false, 1);
+    std::printf("  clouds: seen %.3f hidden %.3f, without detail %.3f; folds: hidden %.3f\n", clouds[0], clouds[1], off[1], folds[1]);
+    CHECK(clouds[1] > 0.4 * clouds[0] && clouds[1] < 1.5 * clouds[0]);
+    CHECK(off[1] < 0.02);
+    CHECK(folds[1] < 0.02);
+}
+
+// What is painted dark in a spread mask shows where the picture sees it and goes nowhere else.
+static void testSpreadMask() {
+    Mesh m = bumpy(160, 80, 1.f);
+    computeNormals(m);
+    auto shares = [&](const ReferenceView& v) { // blue on the seen and on the hidden lower half
+        SurfaceColor c;
+        c.build(m, {v}, quietColor());
+        const auto col = c.vertexColors();
+        std::array<double, 2> blue{}, n{};
+        for (size_t i = 0; i < col.size(); i++) {
+            const size_t side = m.nrm[i].z > 0.5f ? 0 : m.nrm[i].z < -0.3f ? 1 : 2;
+            if (side == 2 || m.pos[i].y > -0.15f || m.pos[i].y < -0.4f) continue; // not the very bottom, which is hidden too
+            n[side]++;
+            blue[side] += col[i].z > col[i].x;
+        }
+        return std::array<double, 2>{blue[0] / n[0], blue[1] / n[1]};
+    };
+    ReferenceView v = frontPicture(m, twoTone);
+    const auto plain = shares(v);
+    v.spread = Image(200, 200, {1, 1, 1, 1}); // may be smaller than the picture
+    const auto open = shares(v);
+    CHECK(plain == open);
+    CHECK(plain[0] > 0.98 && plain[1] > 0.9);
+    for (int y = 98; y < 200; y++) for (int x = 0; x < 200; x++) v.spread.at(x, y) = {0, 0, 0, 1};
+    const auto masked = shares(v);
+    std::printf("  spread mask: blue below %.2f seen, %.2f hidden (without mask %.2f)\n", masked[0], masked[1], plain[1]);
+    CHECK(masked[0] > 0.95); // narrow places between the bumps are hidden and change
+    CHECK(masked[1] < 0.02);
+    for (V4& p : v.spread.px) p.w = 0; // transparent: nothing is painted
+    CHECK(shares(v) == plain);
+    v.spread = Image(200, 200, {0, 0, 0, 1});
+    std::string e = errorOf([&] { shares(v); });
+    CHECK(has(e, "leaves nothing"));
+    v.spread = Image(200, 100, {1, 1, 1, 1});
+    CHECK(has(errorOf([&] { shares(v); }), "shape of its picture"));
+    // The mask is flipped together with its picture.
+    Mesh ball = sphere(96, 48, 0.5f);
+    computeNormals(ball);
+    std::vector<ReferenceView> two{frontPicture(ball, twoTone, 225)};
+    two[0].spread = Image(400, 400, {1, 1, 1, 1});
+    two[0].spread.at(3, 7) = {0, 0, 0, 1};
+    CHECK(addMirroredViews(two, ball) && two.size() == 2);
+    CHECK(two[1].spread.at(396, 7).x == 0 && two[1].spread.at(3, 7).x == 1);
+}
+
+// The preview multiplies vertex colours and textures as the projection does, and textures repeat.
+static void testPreviewColours() {
+    Model m;
+    m.mesh.pos = {{0, 0, 0}, {1, 0, 0}, {1, 1, 0}, {0, 1, 0}};
+    m.mesh.idx = {0, 1, 2, 0, 2, 3};
+    m.mesh.nrm.assign(4, {0, 0, 1});
+    m.mesh.col.assign(4, {1, 0, 0});
+    m.mesh.uv = {{0, 0}, {1, 0}, {1, 1}, {0, 1}};
+    ViewOptions vo;
+    vo.w = vo.h = 32;
+    vo.shade = Shade::Albedo;
+    auto middle = [&] { return renderView(m, inspectionCamera(boundsOf(m.mesh), 270, 0, 0.5, 0.5, 1.2), vo).at(16, 16).xyz(); };
+    CHECK(length(middle() - V3{1, 0, 0}) < 0.01f);
+    m.material.baseColorTex = Image(4, 4, {1, 1, 1, 1});
+    CHECK(length(middle() - V3{1, 0, 0}) < 0.01f);
+    m.mesh.col.clear();
+    CHECK(length(middle() - V3{1, 1, 1}) < 0.01f);
+    // Left half green, right half blue, looked up two tiles further on.
+    for (int y = 0; y < 4; y++) for (int x = 0; x < 4; x++) m.material.baseColorTex.at(x, y) = x < 2 ? V4{0, 1, 0, 1} : V4{0, 0, 1, 1};
+    m.mesh.uv = {{2.1f, 0}, {2.3f, 0}, {2.3f, 1}, {2.1f, 1}};
+    CHECK(length(middle() - V3{0, 1, 0}) < 0.01f);
+    // A normal map works without a colour texture.
+    m.material.baseColorTex = {};
+    m.material.normalTex = Image(4, 4, {1, 0.5f, 0.5f, 1});
+    m.mesh.tan.assign(4, {1, 0, 0, 1});
+    SurfacePoint p = surfaceAt(m.mesh, m.material, 0, 0.3f, 0.3f);
+    CHECK(p.normal.x > 0.99f);
+}
+
+static void testFilesAreReplacedWhole() {
+    const std::string dir = tempFile("mk_replace"), f = dir + "/a.bin";
+    std::filesystem::remove_all(dir);
+    createParentFolder(f);
+    writeFile(f, {{"old", 3}});
+    writeFile(f, {{"ne", 2}, {"w!", 2}});
+    auto b = readFile(f);
+    CHECK(std::string(b.begin(), b.end()) == "new!");
+    CHECK(sameFile(f, dir + "/../mk_replace/a.bin") && !sameFile(f, dir + "/b.bin"));
+    using std::filesystem::perms;
+    std::filesystem::permissions(f, perms::owner_write | perms::group_write | perms::others_write, std::filesystem::perm_options::remove);
+    std::string e = errorOf([&] { writeFile(f, {{"x", 1}}); });
+    b = readFile(f);
+#ifdef _WIN32 // root may write everywhere
+    CHECK(has(e, "cannot write"));
+    CHECK(std::string(b.begin(), b.end()) == "new!");
+#endif
+    std::filesystem::permissions(f, perms::owner_write, std::filesystem::perm_options::add);
+    CHECK(has(errorOf([&] { writeFile(dir, {{"x", 1}}); }), "cannot write")); // a folder
+    size_t files = 0;
+    for (auto& p : std::filesystem::directory_iterator(dir)) { (void)p; files++; }
+    CHECK(files == 1); // no temporary files left
+    std::filesystem::remove_all(dir);
+}
+
 static void testLocaleAndPaths() {
     Model m;
     m.mesh = sphere(24, 12, 0.5f, {0.25f, 0.125f, -0.3f});
@@ -1229,7 +1534,9 @@ int main(int argc, char** argv) {
     struct T { const char* name; void (*f)(); } tests[] = {{"math", testMath}, {"rasteriser", testRaster}, {"bvh", testBvh}, {"topology and glb", testTopologyAndGlb}, {"repair", testRepair}, {"simplification", testDecimate}, {"camera recovery", testCameraRecovery}, {"colour and baking", testColorAndBake}, {"two views", testTwoViews}, {"raw colour hint", testRawColourHint}, {"thin parts", testThinPartsAreNoFlakes}, {"tones", testTonesOfOneMaterial}, {"mirror", testMirroredView}, {"openwork", testOpenworkReduction},
         {"parallel errors", testParallelErrors}, {"broken input", testBrokenInput}, {"many shells", testManyShells}, {"grid distance", testGridDistance}, {"reversed input", testReversedInput}, {"repeatable", testRepeatable}, {"any size", testAnySize},
         {"dense bake", testDenseBake}, {"materials, samples", testMaterialsAndSamples}, {"split and separate", testSplitAndSeparateParts}, {"view weight", testViewWeight}, {"mask needed", testMaskNeeded}, {"detail alignment", testDetailAlignment},
-        {"foreign glb", testForeignGlb}, {"locale and paths", testLocaleAndPaths}, {"deep tree", testDeepTree}, {"thread count", testThreadCountChanges}, {"seam lighting", testSeamLighting}, {"many regions", testManyRegions}};
+        {"foreign glb", testForeignGlb}, {"locale and paths", testLocaleAndPaths}, {"deep tree", testDeepTree}, {"thread count", testThreadCountChanges}, {"seam lighting", testSeamLighting}, {"many regions", testManyRegions},
+        {"thin walls", testThinWalls}, {"touching parts", testTouchingParts}, {"thin wall bake", testThinWallBake}, {"from above", testPictureFromAbove}, {"preview colours", testPreviewColours}, {"whole files", testFilesAreReplacedWhole},
+        {"hidden profile", testHiddenSideFollowsTheProfile}, {"bright middle", testBrightMiddleIsNoPrint}, {"fade", testFadeDoesNotDependOnTheMesh}, {"clouds", testCloudedMaterials}, {"spread mask", testSpreadMask}};
     const char* only = argc > 2 && !std::strcmp(argv[1], "--only") ? argv[2] : nullptr;
     int part = 0, parts = 1, number = 0;
     if (argc > 2 && !std::strcmp(argv[1], "--part")) std::sscanf(argv[2], "%d/%d", &part, &parts);

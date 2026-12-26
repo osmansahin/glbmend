@@ -26,7 +26,7 @@ struct BakeReport {
     size_t triangles = 0, vertices = 0;
     size_t charts = 0;
     float utilization = 0;
-    Topology topology;                               // of the simplified surface
+    Topology topology;                               // of the result
     double devMean = 0, devP99 = 0, devMax = 0;      // simplified vs. high surface, fraction of the longest side
     double seconds = 0;
 };

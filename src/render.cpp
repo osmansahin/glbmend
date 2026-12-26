@@ -42,6 +42,32 @@ ViewCamera inspectionCamera(const Bounds& b, double az, double el, double u, dou
     return cam;
 }
 
+SurfacePoint surfaceAt(const Mesh& m, const Material& mt, size_t tri, float u, float v) {
+    const uint32_t* q = &m.idx[tri * 3];
+    const float s = 1 - u - v;
+    auto mix = [&](const auto& a) { return a[q[0]] * s + a[q[1]] * u + a[q[2]] * v; };
+    SurfacePoint r;
+    r.albedo = mt.baseColor;
+    r.normal = m.nrm.empty() ? V3{0, 0, 1} : normalize(mix(m.nrm));
+    r.roughness = mt.roughness;
+    r.metallic = mt.metallic;
+    if (!m.col.empty()) r.albedo = r.albedo * mix(m.col);
+    if (m.uv.empty()) return r;
+    const V2 t = mix(m.uv);
+    if (mt.baseColorTex.w) r.albedo = r.albedo * srgbToLinear(mt.baseColorTex.texture(t).xyz());
+    if (mt.metallicRoughnessTex.w) {
+        V4 o = mt.metallicRoughnessTex.texture(t);
+        r.roughness *= o.y;
+        r.metallic *= o.z;
+        if (mt.occlusionInOrm) r.occlusion = o.x;
+    }
+    if (mt.normalTex.w && !m.tan.empty()) {
+        const V3 tx = mix(m.tan).xyz(), bt = cross(r.normal, tx) * m.tan[q[0]].w, e = mt.normalTex.texture(t).xyz() * 2.f - V3{1, 1, 1};
+        r.normal = normalize(tx * e.x + bt * e.y + r.normal * e.z);
+    }
+    return r;
+}
+
 Image renderView(const Model& model, const ViewCamera& cam, const ViewOptions& opt) {
     const Mesh& m = model.mesh;
     const Material& mt = model.material;
@@ -56,29 +82,14 @@ Image renderView(const Model& model, const ViewCamera& cam, const ViewOptions& o
     parallelFor(size_t(H), 16, [&](size_t b, size_t e, int) {
         for (size_t i = b * size_t(W); i < e * size_t(W); i++) {
             if (rb.tri[i] < 0) continue;
-            V3 n = m.nrm.empty() ? V3{0, 0, 1} : normalize(interpolate(rb, i, m.nrm, m.idx.data()));
+            SurfacePoint sp = surfaceAt(m, mt, size_t(rb.tri[i]), rb.u[i], rb.v[i]);
+            V3 n = sp.normal, alb = sp.albedo;
+            float rough = sp.roughness, metal = sp.metallic;
             V3 p = interpolate(rb, i, m.pos, m.idx.data());
             V3 v = normalize(V3(cam.eye) - p);
             const uint32_t* q = &m.idx[size_t(rb.tri[i]) * 3];
             V3 gn = cross(m.pos[q[1]] - m.pos[q[0]], m.pos[q[2]] - m.pos[q[0]]);
             bool back = dot(gn, v) < 0;
-            V3 alb = mt.baseColor;
-            float rough = mt.roughness, metal = mt.metallic;
-            if (!m.uv.empty() && mt.baseColorTex.w) {
-                V2 t = interpolate(rb, i, m.uv, m.idx.data());
-                alb = alb * srgbToLinear(mt.baseColorTex.sample(t.x * float(mt.baseColorTex.w), t.y * float(mt.baseColorTex.h)).xyz());
-                if (mt.metallicRoughnessTex.w) {
-                    V4 o = mt.metallicRoughnessTex.sample(t.x * float(mt.metallicRoughnessTex.w), t.y * float(mt.metallicRoughnessTex.h));
-                    rough *= o.y;
-                    metal *= o.z;
-                }
-                if (mt.normalTex.w && !m.tan.empty()) {
-                    V4 ta = interpolate(rb, i, m.tan, m.idx.data());
-                    V3 tx = ta.xyz(), bt = cross(n, tx) * (m.tan[q[0]].w);
-                    V3 s = mt.normalTex.sample(t.x * float(mt.normalTex.w), t.y * float(mt.normalTex.h)).xyz() * 2.f - V3{1, 1, 1};
-                    n = normalize(tx * s.x + bt * s.y + n * s.z);
-                }
-            } else if (!m.col.empty()) alb = alb * interpolate(rb, i, m.col, m.idx.data());
             V3 c;
             if (opt.shade == Shade::Normal) {
                 c = srgbToLinear(n * 0.5f + V3{0.5f, 0.5f, 0.5f});

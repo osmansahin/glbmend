@@ -26,11 +26,12 @@ struct Model {
 //
 // One model per material (and set of vertex attributes) of the default scene, node transforms applied.
 // Throws when the file needs decompression or another extension that changes the geometry.
-std::vector<Model> loadGlbParts(const std::string& path);
+// `notes` receives a sentence for everything that the file holds and the result does not.
+std::vector<Model> loadGlbParts(const std::string& path, std::vector<std::string>* notes = nullptr);
 // Joins the parts to one mesh. Several materials do not fit one Model, so with more than one part
 // the base colours are sampled to vertex colours, and normals survive only when every part has them.
 Model mergeParts(std::vector<Model> parts);
-Model loadGlb(const std::string& path); // mergeParts(loadGlbParts(path))
+Model loadGlb(const std::string& path, std::vector<std::string>* notes = nullptr); // mergeParts(loadGlbParts(path))
 void saveGlb(const std::string& path, const Model& model);
 
 } // namespace mk

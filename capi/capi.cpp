@@ -1,6 +1,7 @@
 #include "mk/capi.h"
 #include "mk/bake.hpp"
 #include "mk/color.hpp"
+#include "mk/files.hpp"
 #include "mk/glb.hpp"
 #include "mk/parallel.hpp"
 #include "mk/repair.hpp"
@@ -235,9 +236,51 @@ mk_status mk_model_texture(const mk_model* m, int which, uint8_t* rgb) {
             for (size_t k = 0; k < 3; k++) rgb[i * 3 + k] = uint8_t(mk::saturate((&t->px[i].x)[k]) * 255.f + 0.5f);
     });
 }
+mk_status mk_model_set_geometry(mk_model* m, const float* xyz, const float* normals, const float* uv, size_t nv, const uint32_t* f, size_t nt) {
+    return guard([&] {
+        need(m && xyz && normals && uv && f && nv >= 3 && nt >= 1, "missing or empty array");
+        for (size_t i = 0; i < nt * 3; i++) need(f[i] < nv, "face index out of range");
+        mk::Mesh g;
+        g.pos.resize(nv);
+        g.nrm.resize(nv);
+        g.uv.resize(nv);
+        for (size_t i = 0; i < nv; i++) {
+            g.pos[i] = {xyz[i * 3], xyz[i * 3 + 1], xyz[i * 3 + 2]};
+            g.nrm[i] = {normals[i * 3], normals[i * 3 + 1], normals[i * 3 + 2]};
+            g.uv[i] = {uv[i * 2], uv[i * 2 + 1]};
+            for (int k = 0; k < 3; k++) need(std::fabs(g.pos[i][k]) < 1e18f, "vertex coordinates must be finite numbers");
+            need(std::fabs(uv[i * 2]) < 1e18f && std::fabs(uv[i * 2 + 1]) < 1e18f, "texture coordinates must be finite numbers");
+            const float l = mk::length(g.nrm[i]);
+            need(l > 0.5f && l < 2, "normals must have a length of one");
+            if (std::fabs(l - 1) > 1e-3f) g.nrm[i] = g.nrm[i] / l;
+        }
+        g.idx.assign(f, f + nt * 3);
+        mk::computeTangents(g);
+        m->m.mesh = std::move(g);
+    });
+}
+mk_status mk_model_set_texture(mk_model* m, int which, const uint8_t* rgb, int32_t size) {
+    return guard([&] {
+        need(m && rgb && size >= 1 && size <= 16384, "missing argument or bad texture size");
+        need(texture(m, which) != nullptr, "no such texture");
+        mk::Image im(size, size);
+        for (size_t i = 0; i < im.px.size(); i++) im.px[i] = {rgb[i * 3] / 255.f, rgb[i * 3 + 1] / 255.f, rgb[i * 3 + 2] / 255.f, 1};
+        mk::Material& t = m->m.material;
+        (which == 0 ? t.baseColorTex : which == 1 ? t.normalTex : t.metallicRoughnessTex) = std::move(im);
+    });
+}
+mk_status mk_model_topology(const mk_model* m, mk_topology* out) {
+    return guard([&] {
+        need(m && out, "missing argument");
+        need(out->struct_size > sizeof(uint32_t), "struct_size not set");
+        const mk::Topology t = mk::analyzeTopology(m->m.mesh);
+        giveSized(out, out->struct_size, {0, t.closedManifold(), int64_t(t.triangles), int64_t(t.components), int64_t(t.boundaryEdges), int64_t(t.nonManifoldEdges), int64_t(t.misorientedEdges), int64_t(t.nonManifoldVertices)});
+    });
+}
 mk_status mk_model_save(const mk_model* m, const char* path) {
     return guard([&] {
         need(m && path, "missing argument");
+        mk::createParentFolder(path);
         mk::saveGlb(path, m->m);
     });
 }

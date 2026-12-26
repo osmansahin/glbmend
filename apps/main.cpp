@@ -13,7 +13,6 @@
 #include <cstdio>
 #include <functional>
 #include <map>
-#include <set>
 #include <sstream>
 #include <stdexcept>
 #ifdef _WIN32
@@ -23,6 +22,8 @@
 #include <shellapi.h>
 #pragma comment(lib, "psapi.lib")
 #pragma comment(lib, "shell32.lib")
+#else
+#include <sys/resource.h>
 #endif
 
 using namespace mk;
@@ -34,7 +35,13 @@ static double peakMemoryMb() {
     GetProcessMemoryInfo(GetCurrentProcess(), &c, sizeof c);
     return double(c.PeakWorkingSetSize) / 1048576.0;
 #else
-    return 0;
+    rusage u{};
+    getrusage(RUSAGE_SELF, &u);
+#ifdef __APPLE__
+    return double(u.ru_maxrss) / 1048576.0;
+#else
+    return double(u.ru_maxrss) / 1024.0;
+#endif
 #endif
 }
 
@@ -58,6 +65,7 @@ static double number(const std::string& what, const std::string& s) {
 }
 static int whole(const std::string& what, double v) {
     if (!(std::fabs(v) <= 2147483647.0)) throw std::runtime_error(what + " is out of range");
+    if (v != std::trunc(v)) throw std::runtime_error(what + " must be a whole number");
     return int(v);
 }
 
@@ -86,6 +94,31 @@ static std::vector<double> numbers(const std::string& what, const std::string& s
     return r;
 }
 
+// What a person should know about a result. Warnings count for --strict, notes do not.
+struct Findings {
+    std::vector<std::string> warnings, notes;
+    void warn(const std::string& s) { std::fflush(stdout); std::fprintf(stderr, "warning: %s\n", s.c_str()); warnings.push_back(s); }
+    void note(const std::string& s) { std::printf("note: %s\n", s.c_str()); notes.push_back(s); }
+};
+template <class... T> static std::string text(const char* format, T... v) {
+    char b[1024];
+    std::snprintf(b, sizeof b, format, v...);
+    return b;
+}
+static Model load(const std::string& path, Findings& f) {
+    std::vector<std::string> notes;
+    Model m = loadGlb(path, &notes);
+    for (auto& n : notes) f.note(path + ": " + n);
+    return m;
+}
+// The raw model is often the only copy.
+static void keepInputs(const std::vector<std::string>& inputs, const std::vector<std::string>& outputs) {
+    for (auto& o : outputs)
+        for (auto& i : inputs)
+            if (!i.empty() && sameFile(i, o)) throw std::runtime_error("the output " + o + " is also an input; choose another name");
+}
+constexpr int kStrictExit = 3; // finished, but --strict found warnings
+
 static void printTopology(const char* label, const Mesh& m) {
     Topology t = analyzeTopology(m);
     Bounds b = boundsOf(m);
@@ -94,13 +127,14 @@ static void printTopology(const char* label, const Mesh& m) {
 }
 
 static int cmdInfo(const Args& a) {
-    for (auto& p : a.pos) printTopology(p.c_str(), loadGlb(p).mesh);
+    Findings f;
+    for (auto& p : a.pos) printTopology(p.c_str(), load(p, f).mesh);
     return 0;
 }
 
 // panel in.glb out.png [--front 270] [--view az,el,u,v,span]... [--shade lit|albedo|clay|normal] [--size 640]
 static int cmdPanel(const Args& a) {
-    if (a.pos.size() < 2) throw std::runtime_error("panel needs input.glb output.png");
+    keepInputs({a.pos[0]}, {a.pos[1]});
     createParentFolder(a.pos[1]);
     Model m = loadGlb(a.pos[0]);
     if (m.mesh.nrm.empty()) computeNormals(m.mesh);
@@ -108,6 +142,7 @@ static int cmdPanel(const Args& a) {
     ViewOptions o;
     o.w = o.h = a.integer("size", 640);
     std::string sh = a.str("shade", "lit");
+    if (sh != "lit" && sh != "albedo" && sh != "clay" && sh != "normal") throw std::runtime_error("--shade is lit, albedo, clay or normal");
     o.shade = sh == "clay" ? Shade::Clay : sh == "albedo" ? Shade::Albedo : sh == "normal" ? Shade::Normal : Shade::Lit;
     std::vector<std::vector<double>> views;
     for (auto& s : a.all("view")) views.push_back(numbers("--view", s));
@@ -136,57 +171,70 @@ static RepairOptions repairOptions(const Args& a) {
     o.polish = a.num("polish", o.polish);
     return o;
 }
-static void printRepair(const RepairReport& r) {
+static void printRepair(const RepairReport& r, Findings& f) {
     std::printf("repair: %zu of %zu input shells removed, %zu flakes (%zu voxels), %zu loose solids, %zu ambiguous nodes fixed, %zu new patches (%.2f %% of vertices)\n",
                 r.removedComponents, r.inputComponents, r.flakeCount, r.flakeVoxels, r.removedSolids, r.ambiguousFixes, r.tunnelPatches, r.newSurfaceShare * 100);
     std::printf("repair: %zu triangles, genus %lld, %s, nonmanifold vertices %zu\n", r.after.triangles, (2 * (long long)r.after.components - r.after.euler) / 2, r.after.explain().c_str(), r.after.nonManifoldVertices);
     std::printf("deviation (%% of longest side): repaired to input mean %.4f p95 %.4f p99 %.4f max %.4f; visible input to repaired mean %.4f p95 %.4f p99 %.4f\n",
                 r.devMean * 100, r.devP95 * 100, r.devP99 * 100, r.devMax * 100, r.covMean * 100, r.covP95 * 100, r.covP99 * 100);
-    if (r.newSurfaceShare > 0.1 && r.newSurfaceShare <= 0.5) std::printf("note: closing openings made %.0f %% of the surface; for openwork, wicker or foliage try --hole 0\n", r.newSurfaceShare * 100);
-    if (r.newSurfaceShare > 0.5) std::printf("warning: most of the result does not follow the input surface; check it by eye\n");
+    if (r.newSurfaceShare > 0.1 && r.newSurfaceShare <= 0.5) f.note(text("closing openings made %.0f %% of the surface; for openwork, wicker or foliage try --hole 0", r.newSurfaceShare * 100));
+    if (r.newSurfaceShare > 0.5) f.warn("most of the result does not follow the input surface; check it by eye");
     std::printf("repair time %.1f s\n", r.seconds);
+}
+static void checkSurface(const std::string& what, const Topology& t, Findings& f) {
+    if (!t.watertight()) f.warn(what + " is " + t.explain());
+    else if (t.nonManifoldVertices) f.warn(text("%s has %zu points where two parts of the surface touch", what.c_str(), t.nonManifoldVertices));
 }
 // repair in.glb out.glb [--res 512] [--hole 0.012] [--flake 0.0085] [--polish 0]
 static int cmdRepair(const Args& a) {
-    if (a.pos.size() < 2) throw std::runtime_error("repair needs input.glb output.glb");
+    keepInputs({a.pos[0]}, {a.pos[1]});
     createParentFolder(a.pos[1]);
-    Model m = loadGlb(a.pos[0]);
+    Findings found;
+    Model m = load(a.pos[0], found);
     RepairReport r;
     std::vector<uint8_t> gen;
     Model o;
     o.mesh = repairMesh(m.mesh, repairOptions(a), &r, &gen);
-    printRepair(r);
+    printRepair(r, found);
+    checkSurface("the result", r.after, found);
     if (a.has("mark")) {
         o.mesh.col.assign(o.mesh.pos.size(), {0.6f, 0.6f, 0.6f});
         for (size_t i = 0; i < gen.size(); i++) if (gen[i]) o.mesh.col[i] = {0.9f, 0.1f, 0.05f};
     }
     saveGlb(a.pos[1], o);
-    return 0;
+    return a.has("strict") && !found.warnings.empty() ? kStrictExit : 0;
 }
 
-static void printFit(const FitReport& r, const FitCamera& c) {
+static void printFit(const FitReport& r, const FitCamera& c, Findings& f) {
     std::printf("camera: azimuth %.2f elevation %.2f roll %.2f distance %.3f fov %.1f deg\n", c.azimuth, c.elevation, c.roll, c.distance, c.fovDegrees());
     std::printf("silhouette IoU: bounding box fit %.4f, camera fit %.4f, with elastic correction %.4f; outlines %.2f %% apart\n", r.iouBefore, r.iouCamera, r.iouAfter, r.outlineDistance);
     std::printf("colour edge distance (%% of picture height): %.3f, %.3f, %.3f; elastic shift mean %.1f px, max %.1f px\n", r.edgeBefore, r.edgeCamera, r.edgeAfter, r.meanWarp, r.maxWarp);
     if (r.doubtful) {
-        std::fprintf(stderr, "warning: the picture does not match the model from azimuth %.0f (the outlines are %.1f %% of its size apart); its colours may land in the wrong place\n", c.azimuth, r.outlineDistance);
-        if (r.betterAzimuth >= 0) std::fprintf(stderr, "warning: azimuth %.0f fits better, try that or leave the azimuth out\n", r.betterAzimuth);
+        f.warn(text("the picture does not match the model from azimuth %.0f (the outlines are %.1f %% of its size apart); its colours may land in the wrong place", c.azimuth, r.outlineDistance));
+        if (r.betterAzimuth >= 0) f.warn(text("azimuth %.0f fits better, try that or leave the azimuth out", r.betterAzimuth));
     }
-    if (r.rivalAzimuth >= 0) std::printf("note: azimuth %.0f fits almost as well; give the azimuth if the colours are on the wrong side\n", r.rivalAzimuth);
+    if (r.rivalElevation < 1e9) f.note(text("azimuth %.0f, elevation %.0f fits almost as well; give both if the colours are in the wrong place", r.rivalAzimuth, r.rivalElevation));
+    else if (r.rivalAzimuth >= 0) f.note(text("azimuth %.0f fits almost as well; give the azimuth if the colours are on the wrong side", r.rivalAzimuth));
+    if (r.fromBelow) f.note("this camera looks up at the object; if the picture was taken from above, give the elevation, for example 30");
 }
 // align model.glb reference.png [--azimuth 270] [--overlay out.png]
 static int cmdAlign(const Args& a) {
-    if (a.pos.size() < 2) throw std::runtime_error("align needs model.glb reference.png");
-    Model m = loadGlb(a.pos[0]);
+    if (a.has("overlay")) {
+        keepInputs({a.pos[0], a.pos[1]}, {a.str("overlay"), a.str("overlay") + ".rigid.png"});
+        createParentFolder(a.str("overlay"));
+    }
+    Findings found;
+    Model m = load(a.pos[0], found);
     Image ref = loadImage(a.pos[1]);
     FitOptions o;
     o.azimuth = a.has("azimuth") ? a.num("azimuth", 270) : std::nan("");
-    o.elevation = a.num("elevation", 0);
+    o.elevation = a.has("elevation") || a.has("elevation-tolerance") ? a.num("elevation", 0) : std::nan("");
     o.elevationTolerance = a.num("elevation-tolerance", o.elevationTolerance);
     o.azimuthTolerance = a.num("azimuth-tolerance", o.azimuthTolerance);
     o.edges = !a.has("no-edges");
+    o.elastic = !a.has("no-elastic");
     FitResult f = fitCamera(m.mesh, ref, o);
-    printFit(f.report, f.cam);
+    printFit(f.report, f.cam, found);
     if (a.has("overlay")) {
         savePng(a.str("overlay"), fitOverlay(m.mesh, ref, f));
         FitResult g = f;
@@ -196,26 +244,42 @@ static int cmdAlign(const Args& a) {
     return 0;
 }
 
-// --ref file[,azimuth|auto[,elevation[,weight]]] (repeatable); without an azimuth the direction is searched for
+// "file,a,b" -> {file, a, b} with at most `most` values. File names may contain commas, so values are
+// only split off until the rest is the name of a file.
+static std::vector<std::string> fileAndValues(const std::string& s, size_t most) {
+    std::string file = s;
+    std::vector<std::string> v;
+    while (!isFile(file) && v.size() < most && file.find(',') != std::string::npos) {
+        size_t c = file.rfind(',');
+        v.insert(v.begin(), file.substr(c + 1));
+        file.erase(c);
+    }
+    if (!isFile(file)) throw std::runtime_error("cannot open " + s.substr(0, s.find(',')));
+    v.insert(v.begin(), file);
+    return v;
+}
+// --ref file[,azimuth|auto[,elevation|auto[,weight]]] (repeatable); what is not given is searched for
 static std::vector<ReferenceView> referenceViews(const Args& a) {
     std::vector<ReferenceView> r;
     for (auto& s : a.all("ref")) {
-        std::vector<std::string> p;
-        std::stringstream ss(s);
-        std::string t;
-        while (std::getline(ss, t, ',')) p.push_back(t);
+        const std::vector<std::string> p = fileAndValues(s, 3);
         ReferenceView v;
         v.image = loadImage(p.at(0));
         std::string problem = maskProblem(v.image);
         if (!problem.empty()) throw std::runtime_error(p[0] + ": " + problem);
         v.azimuth = std::nan("");
         if (p.size() > 1 && p[1] != "auto") v.azimuth = number("--ref azimuth", p[1]);
-        if (p.size() > 2) v.elevation = number("--ref elevation", p[2]);
+        v.elevation = a.has("elevation-tolerance") ? 0 : std::nan("");
+        if (p.size() > 2 && p[2] != "auto") v.elevation = number("--ref elevation", p[2]);
         if (p.size() > 3) v.weight = number("--ref weight", p[3]);
         if (v.weight < 0) throw std::runtime_error("--ref weight must not be negative");
         r.push_back(std::move(v));
     }
     if (r.empty()) throw std::runtime_error("at least one --ref image is needed");
+    // The first --spread-mask belongs to the first --ref, and so on; "none" leaves one out.
+    const std::vector<std::string> masks = a.all("spread-mask");
+    if (masks.size() > r.size()) throw std::runtime_error("more --spread-mask than --ref");
+    for (size_t i = 0; i < masks.size(); i++) if (masks[i] != "none") r[i].spread = loadImage(masks[i]);
     return r;
 }
 static ColorOptions colorOptions(const Args& a) {
@@ -226,6 +290,7 @@ static ColorOptions colorOptions(const Args& a) {
     o.delight = a.num("delight", o.delight);
     o.detail = a.num("detail", o.detail);
     o.fit.elastic = !a.has("no-elastic");
+    o.fit.edges = !a.has("no-edges");
     o.fit.elevationTolerance = a.num("elevation-tolerance", o.fit.elevationTolerance);
     o.fit.azimuthTolerance = a.num("azimuth-tolerance", o.fit.azimuthTolerance);
     return o;
@@ -240,17 +305,21 @@ static void printRegions(const SurfaceColor& c) {
 }
 // color clean.glb out.glb --ref image.png,azimuth ... writes vertex colours (debug aid)
 static int cmdColor(const Args& a) {
-    if (a.pos.size() < 2) throw std::runtime_error("color needs clean.glb out.glb");
+    std::vector<std::string> inputs{a.pos[0]};
+    for (auto& s : a.all("ref")) inputs.push_back(fileAndValues(s, 3)[0]);
+    for (auto& s : a.all("spread-mask")) inputs.push_back(s);
+    keepInputs(inputs, {a.pos[1], a.pos[1] + ".regions.glb"});
     createParentFolder(a.pos[1]);
+    Findings found;
     Model m;
-    m.mesh = loadGlb(a.pos[0]).mesh;
+    m.mesh = load(a.pos[0], found).mesh;
     m.mesh.uv.clear();
     m.mesh.tan.clear();
     if (m.mesh.nrm.empty()) computeNormals(m.mesh);
     SurfaceColor c;
     std::vector<FitResult> fits;
     c.build(m.mesh, referenceViews(a), colorOptions(a), &fits);
-    for (auto& f : fits) printFit(f.report, f.cam);
+    for (auto& f : fits) printFit(f.report, f.cam, found);
     printRegions(c);
     m.mesh.col = a.has("show-regions") ? c.vertexRegions() : c.vertexColors();
     saveGlb(a.pos[1], m);
@@ -261,18 +330,12 @@ static int cmdColor(const Args& a) {
     return 0;
 }
 
-static std::vector<std::string> split(const std::string& s, char c) {
-    std::vector<std::string> r;
-    std::stringstream ss(s);
-    std::string t;
-    while (std::getline(ss, t, c)) r.push_back(t);
-    return r;
-}
 static BakeOptions bakeOptions(const Args& a) {
     BakeOptions o;
     o.roughness = float(a.num("roughness", o.roughness));
     o.metallic = float(a.num("metallic", o.metallic));
     o.samples = a.integer("samples", o.samples);
+    if (o.samples < 1 || o.samples > 16) throw std::runtime_error("--samples must be between 1 and 16");
     for (auto& s : a.all("material")) { // r,g,b,roughness,metallic with sRGB 0..255 colours
         auto v = numbers("--material", s);
         if (v.size() != 5) throw std::runtime_error("--material needs r,g,b,roughness,metallic");
@@ -309,7 +372,8 @@ static std::vector<Lod> lodList(const Args& a) {
             unit = 1000;
         }
         auto v = numbers("--lod", plain);
-        if (!v.empty()) v[0] = std::round(v[0] * unit);
+        if (!v.empty()) v[0] = unit > 1 ? std::round(v[0] * unit * 1e6) / 1e6 : v[0];
+        for (double q : v) whole("--lod", q);
         if (v.empty() || v.size() > 2 || !(v[0] >= 4 && v[0] < 1e9) || (v.size() > 1 && !(v[1] >= 16 && v[1] <= 16384))) throw std::runtime_error("--lod needs triangles,texture with a texture size from 16 to 16384");
         Lod l{size_t(v[0]), v.size() > 1 ? int(v[1]) : 2048, ""};
         l.name = l.triangles % 1000 ? std::to_string(l.triangles) : std::to_string(l.triangles / 1000) + "k";
@@ -324,27 +388,60 @@ static std::vector<Lod> lodList(const Args& a) {
     return r;
 }
 
+// Turns, scales and moves a finished model: the middle of its base goes to the origin.
+struct Placement {
+    double turn = 0, scale = 1; // degrees around the vertical axis, as for azimuths
+    V3 base;
+    void apply(Mesh& m) const {
+        const float c = float(std::cos(turn * kPi / 180)), s = float(std::sin(turn * kPi / 180));
+        auto rot = [&](V3 v) { return V3{c * v.x + s * v.z, v.y, c * v.z - s * v.x}; };
+        for (V3& p : m.pos) p = rot(p - base) * float(scale);
+        for (V3& n : m.nrm) n = rot(n);
+        for (V4& t : m.tan) t = V4(rot(t.xyz()), t.w);
+    }
+};
+
+static std::string jsonList(const std::vector<std::string>& v) {
+    std::string s;
+    for (auto& t : v) s += (s.empty() ? "\n    " : ",\n    ") + jsonString(t);
+    return s.empty() ? "[]" : "[" + s + "\n  ]";
+}
+
 // finish in.glb outdir/name --ref image,azimuth [--ref ...] [--lod triangles,texture]... : the whole pipeline
 static int cmdFinish(const Args& a) {
-    if (a.pos.size() < 2) throw std::runtime_error("finish needs input.glb and an output prefix");
     double t0 = now();
     // Everything that can be wrong with the arguments shows before the long computation.
-    createParentFolder(a.pos[1]);
     const BakeOptions baking = bakeOptions(a);
     const RepairOptions repairing = repairOptions(a);
     ColorOptions colouring = colorOptions(a);
     std::vector<Lod> lods = lodList(a);
+    const double height = a.num("height", 0);
+    if (a.has("height") && !(height > 0)) throw std::runtime_error("--height must be more than 0");
+    const std::string report = a.pos[1] + "-report.json";
+    auto pathOf = [&](const Lod& l) { return a.pos[1] + "-" + l.name + ".glb"; };
+    std::vector<std::string> inputs{a.pos[0], a.str("clean")}, outputs{report}, pictures;
+    for (auto& s : a.all("ref")) pictures.push_back(fileAndValues(s, 3)[0]);
+    inputs.insert(inputs.end(), pictures.begin(), pictures.end());
+    for (auto& s : a.all("spread-mask")) inputs.push_back(s);
+    for (auto& l : lods) outputs.push_back(pathOf(l));
+    keepInputs(inputs, outputs);
     auto views = referenceViews(a);
-    Model in = loadGlb(a.pos[0]);
+    createParentFolder(a.pos[1]);
+    Findings found;
+    Model in = load(a.pos[0], found);
     RepairReport rr;
     Mesh clean;
-    if (a.has("clean")) { // reuse a mesh written by `repair`
-        clean = weldPositions(loadGlb(a.str("clean")).mesh);
+    const bool reused = a.has("clean"); // a mesh written by `repair`
+    if (reused) {
+        clean = weldPositions(load(a.str("clean"), found).mesh);
         rr.after = analyzeTopology(clean);
+        for (const char* k : {"res", "hole", "patch", "vessel", "flake", "min-component", "polish"})
+            if (a.has(k)) found.note(std::string("--") + k + " has no effect together with --clean");
     } else {
         clean = repairMesh(in.mesh, repairing, &rr);
-        printRepair(rr);
+        printRepair(rr, found);
     }
+    checkSurface("the repaired surface", rr.after, found);
     clean.col.clear();
     computeNormals(clean);
     if (!a.has("no-raw-color")) colouring.rawColor = surfaceColors(in, clean.pos);
@@ -352,28 +449,46 @@ static int cmdFinish(const Args& a) {
     if (a.has("mirror")) {
         Symmetry s;
         if (addMirroredViews(views, clean, &s)) std::printf("mirror: the two halves are %.2f %% apart (plane towards azimuth %.0f), the pictures are used for both\n", s.gap * 100, s.azimuth);
-        else std::fprintf(stderr, "warning: --mirror ignored, the model is not symmetric (its halves are %.1f %% apart)\n", s.gap * 100);
+        else found.note(text("--mirror ignored, the model is not symmetric (its halves are %.1f %% apart)", s.gap * 100));
     }
     SurfaceColor color;
     std::vector<FitResult> fits;
     color.build(clean, views, colouring, &fits);
     for (size_t i = 0; i < fits.size(); i++) {
-        if (i >= given && fits[i].report.doubtful) std::fprintf(stderr, "warning: the mirrored picture does not fit the other half and is not used\n");
-        else printFit(fits[i].report, fits[i].cam);
+        Findings mirrored; // says nothing new
+        if (i >= given && fits[i].report.doubtful) found.note("the mirrored picture does not fit the other half and is not used");
+        else printFit(fits[i].report, fits[i].cam, i < given ? found : mirrored);
     }
     printRegions(color);
-    std::string js = "{\n  \"input_triangles\": " + std::to_string(in.mesh.triangleCount()) + ",\n  \"repaired_triangles\": " + std::to_string(clean.triangleCount()) +
-                     ",\n  \"repaired_watertight\": " + (rr.after.watertight() ? "true" : "false") + ",\n  \"topology\": \"" + rr.after.explain() + "\"";
-    char buf[512];
-    std::snprintf(buf, sizeof buf, ",\n  \"deviation_percent\": {\"repaired_to_input_p99\": %.4f, \"repaired_to_input_max\": %.4f, \"visible_input_to_repaired_mean\": %.4f, \"visible_input_to_repaired_p95\": %.4f, \"visible_input_to_repaired_p99\": %.4f}", rr.devP99 * 100, rr.devMax * 100, rr.covMean * 100, rr.covP95 * 100, rr.covP99 * 100);
-    js += buf;
+
+    Placement place;
+    const Bounds box = boundsOf(clean);
+    const bool placed = a.has("height") || a.has("face-front");
+    if (placed) place.base = {box.center().x, box.lo.y, box.center().z};
+    if (a.has("height")) place.scale = height / std::max(1e-30, double(box.size().y));
+    if (a.has("face-front")) {
+        size_t front = 0;
+        while (front < given && !(views[front].weight > 0)) front++;
+        if (front == given || fits[front].report.doubtful) found.warn("--face-front ignored, no picture shows for certain where the front is");
+        else place.turn = std::remainder(270 - fits[front].cam.azimuth, 360.0);
+    }
+
+    auto flag = [](bool b) { return b ? "true" : "false"; };
+    std::string js = "{\n  \"tool\": \"" MK_PUBLIC_NAME " " MK_VERSION "\",\n  \"input_triangles\": " + std::to_string(in.mesh.triangleCount()) + ",\n  \"repaired_triangles\": " + std::to_string(clean.triangleCount()) +
+                     ",\n  \"repaired_watertight\": " + flag(rr.after.watertight()) + ",\n  \"repaired_closed_manifold\": " + flag(rr.after.closedManifold()) + ",\n  \"topology\": \"" + rr.after.explain() + "\"";
+    if (reused) js += ",\n  \"deviation_percent\": null"; // not measured
+    else js += text(",\n  \"deviation_percent\": {\"repaired_to_input_p99\": %.4f, \"repaired_to_input_max\": %.4f, \"visible_input_to_repaired_mean\": %.4f, \"visible_input_to_repaired_p95\": %.4f, \"visible_input_to_repaired_p99\": %.4f}", rr.devP99 * 100, rr.devMax * 100, rr.covMean * 100, rr.covP95 * 100, rr.covP99 * 100);
     js += ",\n  \"views\": [";
     for (size_t i = 0; i < fits.size(); i++) {
         auto& f = fits[i];
-        std::snprintf(buf, sizeof buf, "%s\n    {\"azimuth\": %.3f, \"elevation\": %.3f, \"roll\": %.3f, \"fov\": %.2f, \"distance\": %.4f, \"iou_bbox\": %.4f, \"iou_camera\": %.4f, \"iou_elastic\": %.4f, \"outline_distance_percent\": %.3f, \"doubtful\": %s}", i ? "," : "", f.cam.azimuth, f.cam.elevation, f.cam.roll, f.cam.fovDegrees(), f.cam.distance, f.report.iouBefore, f.report.iouCamera, f.report.iouAfter, f.report.outlineDistance, f.report.doubtful ? "true" : "false");
-        js += buf;
+        const size_t source = i < given ? i : size_t(views[i].mirrorOf);
+        js += std::string(i ? "," : "") + "\n    {\"picture\": " + jsonString(fromPath(toPath(pictures[source]).filename())) + ", \"mirrored\": " + flag(i >= given);
+        js += text(", \"azimuth\": %.3f, \"elevation\": %.3f, \"roll\": %.3f, \"fov\": %.2f, \"distance\": %.4f, \"iou_bbox\": %.4f, \"iou_camera\": %.4f, \"iou_elastic\": %.4f, \"outline_distance_percent\": %.3f, \"edge_distance_percent\": %.3f, \"doubtful\": %s", f.cam.azimuth, f.cam.elevation, f.cam.roll, f.cam.fovDegrees(), f.cam.distance, f.report.iouBefore, f.report.iouCamera, f.report.iouAfter, f.report.outlineDistance, f.report.edgeCamera, flag(f.report.doubtful));
+        js += ", \"rival_azimuth\": " + (f.report.rivalAzimuth >= 0 ? text("%.1f", f.report.rivalAzimuth) : "null") + ", \"rival_elevation\": " + (f.report.rivalElevation < 1e9 ? text("%.1f", f.report.rivalElevation) : "null") + "}";
     }
-    js += "\n  ],\n  \"outputs\": [";
+    js += "\n  ]";
+    if (placed) js += text(",\n  \"placement\": {\"turned_degrees\": %.3f, \"scale\": %.6g, \"base_was_at\": [%.6g, %.6g, %.6g]}", place.turn, place.scale, place.base.x, place.base.y, place.base.z);
+    js += ",\n  \"outputs\": [";
     bool first = true;
     int failed = 0;
     for (const Lod& l : lods) {
@@ -381,42 +496,41 @@ static int cmdFinish(const Args& a) {
         bo.triangles = l.triangles;
         bo.texture = l.texture;
         BakeReport br;
-        std::string path = a.pos[1] + "-" + l.name + ".glb", file = jsonString(fromPath(toPath(path).filename()));
+        const std::string path = pathOf(l), name = fromPath(toPath(path).filename());
+        js += std::string(first ? "" : ",") + "\n    {\"file\": " + jsonString(name);
+        first = false;
+        double tall = 0;
         try {
             Model m = bakeModel(clean, &color, bo, &br);
+            if (placed) place.apply(m.mesh);
+            tall = boundsOf(m.mesh).size().y;
             saveGlb(path, m);
         } catch (const std::exception& e) { // the other levels are still worth having
             std::fprintf(stderr, "error: %s: %s\n", path.c_str(), e.what());
-            js += std::string(first ? "" : ",") + "\n    {\"file\": " + file + ", \"error\": " + jsonString(e.what()) + "}";
-            first = false;
+            js += ", \"error\": " + jsonString(e.what()) + "}";
             failed++;
             continue;
         }
         std::printf("bake: %s, %zu triangles, %zu vertices, %zu charts, atlas use %.0f %%, %s, simplification error mean %.4f %% p99 %.4f %% max %.4f %%, %.1f s\n", path.c_str(), br.triangles, br.vertices, br.charts, br.utilization * 100, br.topology.explain().c_str(), br.devMean * 100, br.devP99 * 100, br.devMax * 100, br.seconds);
-        std::snprintf(buf, sizeof buf, ", \"triangles\": %zu, \"texture\": %d, \"watertight\": %s, \"error_p99_percent\": %.4f}", br.triangles, bo.texture, br.topology.watertight() ? "true" : "false", br.devP99 * 100);
-        js += std::string(first ? "" : ",") + "\n    {\"file\": " + file + buf;
-        first = false;
+        checkSurface(name, br.topology, found);
+        if (br.triangles > l.triangles + l.triangles / 4) found.note(text("%s keeps %zu triangles, fewer would tear its thin parts", name.c_str(), br.triangles));
+        js += text(", \"triangles\": %zu, \"wanted_triangles\": %zu, \"texture\": %d, \"height\": %.6g, \"watertight\": %s, \"closed_manifold\": %s, \"touching_points\": %zu, \"components\": %zu, \"error_p99_percent\": %.4f}", br.triangles, l.triangles, bo.texture, tall, flag(br.topology.watertight()), flag(br.topology.closedManifold()), br.topology.nonManifoldVertices, br.topology.components, br.devP99 * 100);
     }
-    std::snprintf(buf, sizeof buf, "\n  ],\n  \"seconds\": %.1f,\n  \"peak_memory_mb\": %.0f\n}\n", now() - t0, peakMemoryMb());
-    js += buf;
-    std::string report = a.pos[1] + "-report.json";
-    FILE* f = openFile(report, "wb");
-    if (!f) throw std::runtime_error("cannot write " + report);
-    bool ok = std::fwrite(js.data(), 1, js.size(), f) == js.size();
-    ok = std::fclose(f) == 0 && ok;
-    if (!ok) throw std::runtime_error("short write " + report);
-    return failed ? 1 : 0;
+    js += "\n  ],\n  \"warnings\": " + jsonList(found.warnings) + ",\n  \"notes\": " + jsonList(found.notes);
+    js += text(",\n  \"seconds\": %.1f,\n  \"peak_memory_mb\": %.0f\n}\n", now() - t0, peakMemoryMb());
+    writeFile(report, {{js.data(), js.size()}});
+    if (failed) return 1;
+    return a.has("strict") && !found.warnings.empty() ? kStrictExit : 0;
 }
 
 // scene main.glb outdir [--yaw deg] [--add file.glb,x,z,height,yaw]... [--seconds 6] [--still frame]
 static int cmdScene(const Args& a) {
-    if (a.pos.size() < 2) throw std::runtime_error("scene needs model.glb and an output folder");
     std::vector<SceneObject> objs(1);
     objs[0].parts = loadGlbParts(a.pos[0]);
     objs[0].yaw = float(a.num("yaw", 0));
     for (auto& s : a.all("add")) {
-        auto p = split(s, ',');
-        if (p.size() < 5) throw std::runtime_error("--add needs file,x,z,height,yaw");
+        auto p = fileAndValues(s, 4);
+        if (p.size() != 5) throw std::runtime_error("--add needs file,x,z,height,yaw");
         SceneObject o;
         o.parts = loadGlbParts(p[0]);
         o.position = {float(number("--add x", p[1])), 0, float(number("--add z", p[2]))};
@@ -464,15 +578,33 @@ int main(int argc, char** argv) {
         ~Utf8Console() { if (old) SetConsoleOutputCP(old); }
     } console;
 #endif
-    std::map<std::string, std::function<int(const Args&)>> cmds = {{"info", cmdInfo}, {"panel", cmdPanel}, {"repair", cmdRepair}, {"align", cmdAlign}, {"color", cmdColor}, {"finish", cmdFinish}, {"scene", cmdScene}};
+    // What a command takes: files, options (`*` may be repeated, `!` stands alone, every other one
+    // takes the argument that follows it). A misspelt option must not pass for a finished job.
+    struct Command { std::function<int(const Args&)> run; size_t least, most; const char *files, *options; };
+    const std::string fit = " azimuth-tolerance elevation-tolerance no-edges! no-elastic!", repairs = " res hole patch vessel flake min-component polish strict!", colours = " ref* spread-mask* regions merge delight detail" + fit;
+    const std::string finishing = repairs + colours + " mirror! no-raw-color! clean lod* samples roughness metallic material* height face-front!", marking = repairs + " mark!", aligning = " azimuth elevation overlay" + fit, showing = colours + " show-regions!";
+    const std::map<std::string, Command> cmds = {
+        {"info", {cmdInfo, 1, 1000000, "file.glb...", ""}},
+        {"panel", {cmdPanel, 2, 2, "input.glb output.png", " front view* shade size cols"}},
+        {"repair", {cmdRepair, 2, 2, "input.glb output.glb", marking.c_str()}},
+        {"align", {cmdAlign, 2, 2, "model.glb reference.png", aligning.c_str()}},
+        {"color", {cmdColor, 2, 2, "clean.glb out.glb", showing.c_str()}},
+        {"finish", {cmdFinish, 2, 2, "input.glb and an output prefix", finishing.c_str()}},
+        {"scene", {cmdScene, 2, 2, "model.glb and an output folder", " yaw add* width height seconds fps ss azimuth sweep elevation swing distance target fov rays no-rug! still ffmpeg"}}};
     if (argc < 2 || !cmds.count(args[1])) {
         std::printf(MK_PUBLIC_NAME " " MK_VERSION "\nusage: " MK_PUBLIC_NAME " <command> ...\ncommands:");
         for (auto& c : cmds) std::printf(" %s", c.first.c_str());
         std::printf("\n");
         return argc < 2 ? 0 : 2;
     }
-    // Options that stand alone; every other one takes the argument that follows it.
-    static const std::set<std::string> switches = {"mark", "no-edges", "mirror", "no-elastic", "no-raw-color", "no-rug", "show-regions"};
+    const Command& cmd = cmds.at(args[1]);
+    std::map<std::string, char> known{{"threads", ' '}}; // name -> kind
+    std::stringstream names(cmd.options);
+    for (std::string n; names >> n;) {
+        const char kind = n.back() == '*' || n.back() == '!' ? n.back() : ' ';
+        if (kind != ' ') n.pop_back();
+        known[n] = kind;
+    }
     Args a;
     double t0 = now();
     try {
@@ -480,12 +612,16 @@ int main(int argc, char** argv) {
             std::string s = args[size_t(i)];
             if (s.rfind("--", 0) != 0) { a.pos.push_back(s); continue; }
             s.erase(0, 2);
-            const bool alone = switches.count(s) > 0;
+            if (!known.count(s)) throw std::runtime_error(args[1] + " has no option --" + s);
+            const bool alone = known[s] == '!';
+            if (known[s] != '*' && a.has(s)) throw std::runtime_error("--" + s + " is given twice");
             if (!alone && (i + 1 >= argc || args[size_t(i) + 1].rfind("--", 0) == 0)) throw std::runtime_error("--" + s + " needs a value");
             a.opt.emplace(s, alone ? "1" : args[size_t(++i)]);
         }
         setThreadCount(a.integer("threads", 6));
-        int r = cmds[args[1]](a);
+        if (a.pos.size() < cmd.least) throw std::runtime_error(args[1] + " needs " + cmd.files);
+        if (a.pos.size() > cmd.most) throw std::runtime_error("one argument too many: " + a.pos[cmd.most] + " (" + args[1] + " takes " + cmd.files + "; names with spaces need quotes)");
+        int r = cmd.run(a);
         std::printf("done in %.1f s, peak memory %.0f MB\n", now() - t0, peakMemoryMb());
         return r;
     } catch (const std::exception& e) {

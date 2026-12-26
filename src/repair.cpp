@@ -161,7 +161,8 @@ void fillPockets(const Grid& g, Bytes& inside) {
 
 // Flips outside nodes until no 2x2 face or 2x2x2 block touches itself only diagonally
 // ("well-composed" sets, Latecki et al. 1995): the dual surface is then a 2-manifold.
-size_t makeWellComposed(const Grid& g, Bytes& in) {
+// With `near` only blocks that hold one of its nodes change, and the new nodes join it.
+size_t makeWellComposed(const Grid& g, Bytes& in, Bytes* near = nullptr) {
     size_t total = 0;
     for (int pass = 0; pass < 64; pass++) {
         constexpr size_t kSlab = 4;
@@ -175,6 +176,10 @@ size_t makeWellComposed(const Grid& g, Bytes& in) {
                         size_t n = r + x;
                         uint32_t m = in[n] | in[n + 1] << 1 | in[n + sy] << 2 | in[n + sy + 1] << 3 | in[n + sz] << 4 | in[n + sz + 1] << 5 | in[n + sz + sy] << 6 | in[n + sz + sy + 1] << 7;
                         if (m == 0 || m == 255) continue;
+                        if (near) {
+                            const Bytes& q = *near;
+                            if (!(q[n] | q[n + 1] | q[n + sy] | q[n + sy + 1] | q[n + sz] | q[n + sz + 1] | q[n + sz + sy] | q[n + sz + sy + 1])) continue;
+                        }
                         bool amb = false;
                         static const int face[6][4] = {{0, 1, 2, 3}, {4, 5, 6, 7}, {0, 1, 4, 5}, {2, 3, 6, 7}, {0, 2, 4, 6}, {1, 3, 5, 7}};
                         for (auto& f : face) {
@@ -204,7 +209,11 @@ size_t makeWellComposed(const Grid& g, Bytes& in) {
                 forNeighbors(g, q, [&](size_t o, size_t, int) { s += in[o]; });
                 if (s > bs) { bs = s; best = q; }
             }
-            if (best != ~size_t(0)) { in[best] = 1; fixed++; }
+            if (best != ~size_t(0)) {
+                in[best] = 1;
+                if (near) (*near)[best] = 1;
+                fixed++;
+            }
         }
         total += fixed;
         if (!fixed) break;
@@ -534,6 +543,40 @@ Mesh repairMesh(const Mesh& input, const RepairOptions& opt, RepairReport* repor
     });
     Bytes().swap(label);
 
+    // --- walls thinner than a cell can pass between two nodes: the edge crosses the surface twice
+    // and both of its ends lie outside. The end closer to the wall joins it, or the wall gets holes. Such a wall is one node thick at most places.
+    Bytes thin(N, 0);
+    {
+        std::vector<std::vector<size_t>> found(size_t(g.nz));
+        parallelFor(size_t(g.nz), 4, [&](size_t b, size_t e, int) {
+            for (size_t z = b; z < e; z++)
+                for (size_t i = z * strideZ; i < (z + 1) * strideZ; i++) {
+                    if (inside[i]) { // a wall of a single node
+                        for (int a = 0; a < 3; a++) {
+                            const size_t st = g.stride(a);
+                            if (inside[i - st] || inside[i + st] || !cr.lo[a][i - st] || !cr.lo[a][i]) continue;
+                            found[z].push_back(i);
+                            break;
+                        }
+                        continue;
+                    }
+                    for (int a = 0; a < 3; a++) {
+                        const int lo = cr.lo[a][i], hi = cr.hi[a][i];
+                        if (lo == hi || inside[i + g.stride(a)]) continue; // one crossing: a sheet without a back
+                        found[z].push_back(lo + hi <= 256 ? i : i + g.stride(a));
+                    }
+                }
+        });
+        for (auto& f : found)
+            for (size_t i : f) {
+                rep.thinNodes += !thin[i];
+                inside[i] = thin[i] = 1;
+            }
+        // One layer of nodes hangs together only diagonally where it changes its row. Joined up now, it
+        // does not fall apart into crumbs that the next steps would sweep away.
+        if (rep.thinNodes) makeWellComposed(g, inside, &thin);
+    }
+
     // --- flakes: parts that vanish under an opening with a small ball and stick out far
     if (opt.flakeThickness > 0) {
         double ro = opt.flakeThickness * opt.resolution / 2;
@@ -649,7 +692,7 @@ Mesh repairMesh(const Mesh& input, const RepairOptions& opt, RepairReport* repor
                                         // Nearest intersection seen from the outside end of the edge.
                                         uint8_t code = in0 ? cr.hi[a][en] : cr.lo[a][en];
                                         float t = code ? float(code - 1) / 254.f : 0.5f;
-                                        miss += code == 0;
+                                        miss += code == 0 && !thin[en] && !thin[en + g.stride(a)]; // the other face of a thin wall is close by
                                         V3 p{float(k & 1), float(k >> 1 & 1), float(k >> 2)};
                                         p[a] = t;
                                         s += p;
@@ -704,6 +747,7 @@ Mesh repairMesh(const Mesh& input, const RepairOptions& opt, RepairReport* repor
         log("surface extraction");
     }
     for (int a = 0; a < 3; a++) { Bytes().swap(cr.lo[a]); Bytes().swap(cr.hi[a]); }
+    Bytes().swap(thin);
 
     // --- put vertices back onto the input surface, fair what has no input underneath
     Bvh bvh(src);

@@ -198,8 +198,8 @@ Model bakeModel(const Mesh& high, const SurfaceColor* color, const BakeOptions& 
         if (openEdges(w) < openEdges(low)) low = std::move(w);
     }
     low = decimate(low, opt.triangles, nullptr, true);
+    splitPinchedVertices(low); // the simplifier may let two parts touch in one point
     computeNormals(low);
-    r.topology = analyzeTopology(low);
     say("simplified");
     Bvh bvh(high);
     Bounds b = boundsOf(high);
@@ -221,6 +221,7 @@ Model bakeModel(const Mesh& high, const SurfaceColor* color, const BakeOptions& 
     }
     low = unwrap(low, opt.texture, opt.padding, &r.charts, &r.utilization);
     computeTangents(low);
+    r.topology = analyzeTopology(low); // of what is saved
     r.triangles = low.triangleCount();
     r.vertices = low.pos.size();
     say("unwrapped");
@@ -286,8 +287,15 @@ Model bakeModel(const Mesh& high, const SurfaceColor* color, const BakeOptions& 
                 };
                 consider(a.tri, a.t, a.u, a.v);
                 consider(c.tri, c.t, c.u, c.v);
+                // The closest point of a thin wall may lie on its other face: look again from a little outside.
                 ClosestHit h = bvh.closest(p);
-                if (tri < 0 || std::sqrt(h.dist2) * 2.5f < best) { tri = h.tri; u = h.u; v = h.v; }
+                const float away = std::sqrt(h.dist2);
+                consider(h.tri, away * 2.5f, h.u, h.v);
+                for (float k = 1; tri < 0 && k <= 8; k *= 2) {
+                    ClosestHit o = bvh.closest(p + n * (k * std::max(away, side * 2e-4f)));
+                    consider(o.tri, 1e29f, o.u, o.v);
+                }
+                if (tri < 0) { tri = h.tri; u = h.u; v = h.v; }
                 if (tri < 0) continue;
                 if (color) { csum[i] += color->evaluate(tri, u, v); ccnt[i]++; }
                 if (!main) continue;

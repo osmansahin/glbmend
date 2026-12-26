@@ -61,6 +61,7 @@ struct Loader {
         Model model;
     };
     std::vector<Part> parts;
+    size_t skipped = 0; // groups of points, lines, strips and fans
 
     void node(const cgltf_node* n) {
         if (n->mesh) {
@@ -72,7 +73,7 @@ struct Loader {
     }
 
     void primitive(const cgltf_primitive& pr, const float* w) {
-        if (pr.type != cgltf_primitive_type_triangles) return;
+        if (pr.type != cgltf_primitive_type_triangles) { skipped++; return; }
         const cgltf_accessor *pos = nullptr, *nrm = nullptr, *uv = nullptr, *col = nullptr, *tan = nullptr;
         for (size_t a = 0; a < pr.attributes_count; a++) {
             const auto& at = pr.attributes[a];
@@ -142,7 +143,7 @@ static cgltf_result readForParser(const cgltf_memory_options*, const cgltf_file_
 }
 static void releaseForParser(const cgltf_memory_options*, const cgltf_file_options*, void* data, cgltf_size) { std::free(data); }
 
-std::vector<Model> loadGlbParts(const std::string& path) {
+std::vector<Model> loadGlbParts(const std::string& path, std::vector<std::string>* notes) {
     cgltf_options opt{};
     opt.file.read = readForParser;
     opt.file.release = releaseForParser;
@@ -175,6 +176,15 @@ std::vector<Model> loadGlbParts(const std::string& path) {
         if (!p.model.mesh.idx.empty()) parts.push_back(std::move(p.model));
     }
     if (parts.empty()) throw std::runtime_error("no triangles in " + path);
+    if (notes) {
+        if (l.skipped) notes->push_back("skipped " + std::to_string(l.skipped) + (l.skipped == 1 ? " group" : " groups") + " of points, lines or triangle strips");
+        bool morph = false, outside = false;
+        for (size_t i = 0; i < d->meshes_count; i++)
+            for (size_t k = 0; k < d->meshes[i].primitives_count; k++) morph |= d->meshes[i].primitives[k].targets_count > 0;
+        for (size_t i = 0; i < d->textures_count; i++) outside |= !d->textures[i].image || !d->textures[i].image->buffer_view;
+        if (d->skins_count || d->animations_count || morph) notes->push_back("skeletons, animations and morph targets are not kept, only the shape at rest");
+        if (outside) notes->push_back("some textures are not PNG or JPEG images inside the file and were not read");
+    }
     return parts;
 }
 
@@ -191,8 +201,7 @@ Model mergeParts(std::vector<Model> parts) {
         for (size_t i = 0; i < m.pos.size(); i++) {
             V3 c = mt.baseColor * (m.col.empty() ? V3{1, 1, 1} : m.col[i]);
             if (mt.baseColorTex.w && !m.uv.empty()) {
-                float x = m.uv[i].x - std::floor(m.uv[i].x), y = m.uv[i].y - std::floor(m.uv[i].y);
-                c = c * srgbToLinear(mt.baseColorTex.sample(x * float(mt.baseColorTex.w), y * float(mt.baseColorTex.h)).xyz());
+                c = c * srgbToLinear(mt.baseColorTex.texture(m.uv[i]).xyz());
             }
             o.mesh.col.push_back(c);
         }
@@ -203,7 +212,7 @@ Model mergeParts(std::vector<Model> parts) {
     return o;
 }
 
-Model loadGlb(const std::string& path) { return mergeParts(loadGlbParts(path)); }
+Model loadGlb(const std::string& path, std::vector<std::string>* notes) { return mergeParts(loadGlbParts(path, notes)); }
 
 static std::string num(float v) {
     char b[48]; // like printf("%.9g"), but independent of the locale
@@ -266,13 +275,9 @@ void saveGlb(const std::string& path, const Model& model) {
     while (js.size() % 4) js += ' ';
     size_t total = 12 + 8 + js.size() + 8 + bin.size();
     if (total > 0xffffffffull) throw std::runtime_error("GLB larger than 4 GiB");
-    FILE* f = openFile(path, "wb");
-    if (!f) throw std::runtime_error("cannot write " + path);
     uint32_t head[5] = {0x46546C67u, 2u, uint32_t(total), uint32_t(js.size()), 0x4E4F534Au};
     uint32_t bh[2] = {uint32_t(bin.size()), 0x004E4942u};
-    bool ok = std::fwrite(head, 4, 5, f) == 5 && std::fwrite(js.data(), 1, js.size(), f) == js.size() && std::fwrite(bh, 4, 2, f) == 2 && std::fwrite(bin.data(), 1, bin.size(), f) == bin.size();
-    ok = std::fclose(f) == 0 && ok;
-    if (!ok) throw std::runtime_error("short write " + path);
+    writeFile(path, {{head, sizeof head}, {js.data(), js.size()}, {bh, sizeof bh}, {bin.data(), bin.size()}});
 }
 
 } // namespace mk

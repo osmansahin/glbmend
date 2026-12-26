@@ -3,6 +3,7 @@ import struct
 import sys
 import tempfile
 import unittest
+import zlib
 from pathlib import Path
 
 import numpy as np
@@ -10,6 +11,50 @@ import numpy as np
 sys.path[:0] = [str(Path(__file__).resolve().parents[1]), str(Path(__file__).resolve().parents[1] / "examples")]
 import meshfinish as mf
 from finish_arrays import picture, sphere
+
+
+def read_glb_bytes(data):
+    n = struct.unpack("<I", data[12:16])[0]
+    return json.loads(data[20:20 + n]), data[28 + n:]
+
+
+def read_glb(path):
+    return read_glb_bytes(Path(path).read_bytes())
+
+
+def block(doc, blob, view):
+    v = doc["bufferViews"][view]
+    return blob[v["byteOffset"]:v["byteOffset"] + v["byteLength"]]
+
+
+def accessor(doc, blob, name):
+    a = doc["accessors"][doc["meshes"][0]["primitives"][0]["attributes"][name]]
+    return np.frombuffer(block(doc, blob, a["bufferView"]), np.float32).reshape(a["count"], -1)
+
+
+def image(doc, blob, k):
+    return block(doc, blob, doc["images"][k]["bufferView"])
+
+
+def decode_png(data):
+    """8 bit RGB"""
+    w, h = struct.unpack(">2I", data[16:24])
+    at, raw = 8, b""
+    while at < len(data):
+        size, name = struct.unpack(">I4s", data[at:at + 8])
+        raw += data[at + 8:at + 8 + size] if name == b"IDAT" else b""
+        at += size + 12
+    rows, last = np.frombuffer(zlib.decompress(raw), np.uint8).reshape(h, 1 + w * 3), np.zeros(w * 3, int)
+    out = []
+    for row in rows:
+        line = row[1:].astype(int)
+        for i in range(w * 3):
+            a, b, c = line[i - 3] if i >= 3 else 0, last[i], last[i - 3] if i >= 3 else 0
+            p = a + b - c
+            line[i] = (line[i] + (0, a, b, (a + b) // 2, a if abs(p - a) <= min(abs(p - b), abs(p - c)) else b if abs(p - b) <= abs(p - c) else c)[row[0]]) & 255
+        out.append(line)
+        last = line
+    return np.array(out).reshape(h, w, 3)
 
 
 class Pipeline(unittest.TestCase):
@@ -59,6 +104,64 @@ class Pipeline(unittest.TestCase):
             doc = json.loads(data[20:20 + struct.unpack("<I", data[12:16])[0]])
             self.assertEqual(len(doc["accessors"][0]["min"]), 3)
 
+    def test_save_writes_the_arrays(self):
+        m = mf.finish(*sphere(), [mf.View(picture(), azimuth=270)], already_clean=True, triangles=1000, texture_size=64)
+        x, faces = m.vertices[:, 0].copy(), m.faces.copy()
+        with tempfile.TemporaryDirectory() as d:
+            p = Path(d) / "new" / "a.glb"
+            m.save(p)
+            first = p.read_bytes()
+            m.save(p)
+            self.assertEqual(p.read_bytes(), first)
+            m.vertices[:, 0] += 2
+            m.save(p)
+            doc, blob = read_glb(p)
+            np.testing.assert_allclose(accessor(doc, blob, "POSITION")[:, 0], x + 2, atol=1e-6)
+            self.assertEqual(image(doc, blob, 0), image(*read_glb_bytes(first), 0))
+            m.base_color[:] = (0, 255, 0)
+            m.save(p)
+            doc, blob = read_glb(p)
+            self.assertNotEqual(image(doc, blob, 0), image(*read_glb_bytes(first), 0))
+            self.assertTrue((decode_png(image(doc, blob, 0)) == (0, 255, 0)).all())
+            # Arrays that do not fit together are refused, the older file stays.
+            whole = p.read_bytes()
+            for name, wrong in (("faces", faces + len(x)), ("faces", faces + 0.5), ("normals", m.normals[1:]), ("normals", m.normals * 0), ("orm", m.orm[:32]), ("uvs", m.uvs * np.nan)):
+                kept = getattr(m, name)
+                setattr(m, name, wrong)
+                with self.assertRaises(ValueError, msg=name):
+                    m.save(p)
+                setattr(m, name, kept)
+            self.assertEqual(p.read_bytes(), whole)
+
+    def test_topology_of_the_result(self):
+        v, f, _ = mf.repair(*sphere(), resolution=96)  # the sphere as made is open at its poles
+        m = mf.finish(v, f, [mf.View(picture(), azimuth=270)], already_clean=True, triangles=1000, texture_size=64)
+        self.assertIsNone(m.report)
+        t = m.topology
+        self.assertEqual((t.closed_manifold, t.triangles, t.components, t.touching_points), (1, len(m.faces), 1, 0))
+        m.faces = m.faces[1:]
+        self.assertEqual((m.topology.closed_manifold, m.topology.open_edges), (0, 3))
+
+    def test_faces_are_checked_before_the_conversion(self):
+        v, f = sphere(48, 24)
+        half, far, below = f.astype(float), f.astype(np.int64), f.astype(np.int64)
+        half[0, 0] += 0.5
+        far[0, 0] += 2 ** 32
+        below[0, 0] = -1
+        for wrong in (half, far, below):
+            with self.assertRaises(ValueError):
+                mf.repair(v, wrong, resolution=48)
+        a, b = (mf.repair(v, f.astype(t), resolution=48)[0] for t in (np.int64, np.uint32))
+        np.testing.assert_array_equal(a, b)
+
+    def test_views_from_a_generator(self):
+        view = mf.View(picture(), azimuth=270)
+        m = mf.finish(*sphere(), (v for v in [view]), already_clean=True, triangles=1000, texture_size=64)
+        self.assertEqual(len(m.cameras), 1)
+        for views, options in (((), {}), ([mf.View(picture()[..., :3])], {}), ([view], {"nonsense": 1})):
+            with self.assertRaises((ValueError, TypeError)):
+                mf.finish(np.zeros((3, 3)), np.zeros((0, 3), int), views, **options)
+
     def test_view_weight_zero_only_places_the_camera(self):
         v, f = sphere()
         blue = picture().copy()
@@ -101,5 +204,15 @@ class Pipeline(unittest.TestCase):
         self.assertIn(b"struct_size", mf._last_error())
 
 
+def run_part():
+    """unittest.main(), or with `--part i/n` every n-th test, so that several processes share the work."""
+    if "--part" not in sys.argv:
+        return unittest.main()
+    k = sys.argv.index("--part")
+    i, n = map(int, sys.argv[k + 1].split("/"))
+    tests = [t for group in unittest.defaultTestLoader.loadTestsFromModule(sys.modules["__main__"]) for t in group]
+    sys.exit(not unittest.TextTestRunner().run(unittest.TestSuite(tests[i - 1::n])).wasSuccessful())
+
+
 if __name__ == "__main__":
-    unittest.main()
+    run_part()

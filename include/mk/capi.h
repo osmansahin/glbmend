@@ -61,7 +61,7 @@ typedef struct mk_repair_report {
 typedef struct mk_view {
     const uint8_t* rgba; /* 8 bit sRGB, straight alpha = object mask (transparent around the object), top row first */
     int32_t width, height;
-    double azimuth, elevation; /* approximate direction in degrees; the azimuth is searched for when it is NaN */
+    double azimuth, elevation; /* approximate direction in degrees; what is NaN is searched for */
     double weight;             /* share against other views that see the same spot: 1 = normal, 0 = only find
                                   the camera of this picture and ignore its colours; never negative */
 } mk_view;
@@ -90,6 +90,12 @@ typedef struct mk_bake_options {
     float roughness, metallic;
     int32_t reserved; /* 0; fills the padding, so that a later field changes the size */
 } mk_bake_options;
+
+typedef struct mk_topology {
+    uint32_t struct_size;
+    int32_t closed_manifold; /* no open or shared edges, and no two parts that touch in one point */
+    int64_t triangles, components, open_edges, nonmanifold_edges, misoriented_edges, touching_points;
+} mk_topology;
 
 MK_API int mk_abi_version(void);
 MK_API const char* mk_version(void);
@@ -132,7 +138,13 @@ MK_API const uint32_t* mk_model_faces(const mk_model* m);
 MK_API int32_t mk_model_texture_size(const mk_model* m);
 /* which: 0 base colour (sRGB), 1 normal, 2 occlusion-roughness-metallic; writes size*size*3 bytes */
 MK_API mk_status mk_model_texture(const mk_model* m, int which, uint8_t* rgb_out);
-MK_API mk_status mk_model_save(const mk_model* m, const char* glb_path);
+/* Changes: the arrays replace the present ones. xyz and normals have 3 values per vertex, uv 2; tangents
+ * follow from them. Pixels are RGB, square, for the same `which` as above; textures of one model may differ
+ * in size. The normal map stays as it is, so only move vertices as far as it still fits. */
+MK_API mk_status mk_model_set_geometry(mk_model* m, const float* xyz, const float* normals, const float* uv, size_t vertices, const uint32_t* faces, size_t triangles);
+MK_API mk_status mk_model_set_texture(mk_model* m, int which, const uint8_t* rgb, int32_t size);
+MK_API mk_status mk_model_topology(const mk_model* m, mk_topology* out); /* set struct_size before the call */
+MK_API mk_status mk_model_save(const mk_model* m, const char* glb_path); /* creates the folder */
 MK_API void mk_model_free(mk_model* m);
 
 #ifdef __cplusplus

@@ -28,7 +28,7 @@ struct RepairOptions {
 
 struct RepairReport {
     size_t inputComponents = 0, removedComponents = 0, removedInputTriangles = 0;
-    size_t flakeVoxels = 0, flakeCount = 0, tunnelPatches = 0, ambiguousFixes = 0, removedSolids = 0;
+    size_t flakeVoxels = 0, flakeCount = 0, tunnelPatches = 0, ambiguousFixes = 0, removedSolids = 0, thinNodes = 0;
     double newSurfaceShare = 0; // share of vertices without an input surface underneath
     Topology before, after;
     // Distances as a fraction of the longest side of the input.

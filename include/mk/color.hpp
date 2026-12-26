@@ -22,6 +22,9 @@ struct ReferenceView {
     // direction. It is dropped when it does not fit.
     int mirrorOf = -1;
     double mirrorAzimuth = 90; // direction in the plane of symmetry
+    // Optional, of the same shape as the picture: what is painted dark here colours the surface
+    // where the picture shows it, but never spreads to unseen parts. Transparent counts as light.
+    Image spread;
 };
 
 // Upright plane through the middle of the model that maps it best onto itself.
@@ -40,7 +43,7 @@ struct ColorOptions {
     int regions = 8;          // clusters before merging similar ones, 1..kMaxClusters
     double mergeDistance = 10; // CIELAB distance (reduced lightness weight) below which clusters merge
     double delight = 0.75;    // 0..1 strength of shading removal
-    double detail = 1.0;      // strength of synthesised fine detail in unseen areas
+    double detail = 1.0;      // strength of synthesised detail and colour clouds in unseen areas
     int aoRays = 48;
     // Optional linear colour of the unprocessed model at every vertex (see surfaceColors). It is
     // never copied; it helps to tell the materials apart where no picture looks.
@@ -81,6 +84,8 @@ private:
         Image lin;                 // linear colour, extended beyond the mask
         std::vector<RegionId> lab; // region per pixel
         std::vector<uint8_t> shade; // 1 where the pixel belongs to a dark, shadowed part
+        std::vector<uint8_t> stay;  // 1 where the colour must not spread; may be empty
+        bool stays(size_t pixel) const { return !stay.empty() && stay[pixel]; }
         std::array<float, 10> sh{}; // log shading: 9 harmonics (first unused) and occlusion
         std::vector<float> weight; // per vertex, 0..1: how well this view shows the vertex
         float share = 1;           // user weight against the other views

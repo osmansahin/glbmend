@@ -35,4 +35,11 @@ ViewCamera inspectionCamera(const Bounds& b, double azimuthDeg, double elevation
 Image hstack(const std::vector<Image>& ims);
 Image vstack(const std::vector<Image>& ims);
 
+// Material and vertex colours at a point of a triangle. Every texture counts on its own.
+struct SurfacePoint {
+    V3 albedo, normal;
+    float roughness, metallic, occlusion = 1;
+};
+SurfacePoint surfaceAt(const Mesh& m, const Material& mt, size_t tri, float u, float v);
+
 } // namespace mk

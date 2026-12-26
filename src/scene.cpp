@@ -196,6 +196,10 @@ V3 tonemap(V3 c) {
 
 SceneReport renderTurntable(std::vector<SceneObject> objs, const std::string& dir, const SceneOptions& opt) {
     if (objs.empty()) throw std::runtime_error("scene without objects");
+    if (opt.w < 1 || opt.h < 1 || opt.w > 16384 || opt.h > 16384 || opt.supersample < 1 || opt.supersample > 8) throw std::runtime_error("a frame has 1 to 16384 pixels per side and 1 to 8 samples per pixel and axis");
+    if (!(opt.seconds >= 0 && opt.fps > 0 && opt.seconds * opt.fps < 1e6)) throw std::runtime_error("the length and the frame rate do not make a sequence");
+    const int frames = std::max(1, int(std::lround(opt.seconds * opt.fps)));
+    if (opt.still < -1 || opt.still >= frames) throw std::runtime_error("there is no frame " + std::to_string(opt.still) + ", the sequence has the frames 0 to " + std::to_string(frames - 1));
     SceneReport rep;
     auto now = [] { return std::chrono::duration<double>(std::chrono::steady_clock::now().time_since_epoch()).count(); };
     double t0 = now();
@@ -283,7 +287,6 @@ SceneReport renderTurntable(std::vector<SceneObject> objs, const std::string& di
     std::printf("  lighting gathered in %.1f s\n", rep.bakeSeconds);
 
     std::filesystem::create_directories(toPath(dir));
-    int frames = std::max(1, int(std::lround(opt.seconds * opt.fps)));
     ChildPipe pipe;
     std::string mp4 = dir + ".mp4";
     if (opt.still < 0 && !opt.ffmpeg.empty()) {
@@ -323,38 +326,20 @@ SceneReport renderTurntable(std::vector<SceneObject> objs, const std::string& di
                     if (hit >= 0) {
                         const Baked& w = world[size_t(hit)];
                         const Mesh& m = w.mesh;
-                        const Material& mt = *w.mat;
                         const RasterBuffer& r = rb[size_t(hit)];
                         const uint32_t* q = &m.idx[size_t(r.tri[i]) * 3];
                         float u = r.u[i], v = r.v[i], s = 1 - u - v;
                         V3 p = m.pos[q[0]] * s + m.pos[q[1]] * u + m.pos[q[2]] * v;
-                        V3 n = normalize(m.nrm[q[0]] * s + m.nrm[q[1]] * u + m.nrm[q[2]] * v);
-                        V3 alb = mt.baseColor;
-                        float rough = mt.roughness, metal = mt.metallic, ao = 1;
-                        if (!m.uv.empty() && mt.baseColorTex.w) {
-                            V2 tc = m.uv[q[0]] * s + m.uv[q[1]] * u + m.uv[q[2]] * v;
-                            alb = alb * srgbToLinear(mt.baseColorTex.sample(tc.x * float(mt.baseColorTex.w), tc.y * float(mt.baseColorTex.h)).xyz());
-                            if (mt.metallicRoughnessTex.w) {
-                                V4 o = mt.metallicRoughnessTex.sample(tc.x * float(mt.metallicRoughnessTex.w), tc.y * float(mt.metallicRoughnessTex.h));
-                                rough *= o.y;
-                                metal *= o.z;
-                                if (mt.occlusionInOrm) ao = o.x;
-                            }
-                            if (mt.normalTex.w && !m.tan.empty()) {
-                                V4 ta = m.tan[q[0]] * s + m.tan[q[1]] * u + m.tan[q[2]] * v;
-                                V3 tx = ta.xyz(), bt = cross(n, tx) * m.tan[q[0]].w;
-                                V3 e = mt.normalTex.sample(tc.x * float(mt.normalTex.w), tc.y * float(mt.normalTex.h)).xyz() * 2.f - V3{1, 1, 1};
-                                n = normalize(tx * e.x + bt * e.y + n * e.z);
-                            }
-                        } else if (!m.col.empty()) alb = alb * (m.col[q[0]] * s + m.col[q[1]] * u + m.col[q[2]] * v);
+                        const SurfacePoint sp = surfaceAt(m, *w.mat, size_t(r.tri[i]), u, v);
+                        V3 n = sp.normal;
                         Lit l{w.light[q[0]].sky * s + w.light[q[1]].sky * u + w.light[q[2]].sky * v,
                               w.light[q[0]].key * s + w.light[q[1]].key * u + w.light[q[2]].key * v,
                               w.light[q[0]].rim * s + w.light[q[1]].rim * u + w.light[q[2]].rim * v};
                         // Texture resolution occlusion refines creases between light samples.
-                        l.sky = l.sky * lerp(1.f, 0.6f + 0.4f * ao, 0.35f);
+                        l.sky = l.sky * lerp(1.f, 0.6f + 0.4f * sp.occlusion, 0.35f);
                         V3 v3 = normalize(eye - p);
                         if (dot(n, v3) < 0) n = normalize(n - v3 * dot(n, v3) * 1.01f);
-                        c = shade(alb, clampf(rough, 0.05f, 1), metal, n, v3, l);
+                        c = shade(sp.albedo, clampf(sp.roughness, 0.05f, 1), sp.metallic, n, v3, l);
                     } else {
                         // Backdrop: warm studio wall that the floor fades into.
                         V3 wall = lerp(V3{0.105f, 0.085f, 0.07f}, V3{0.035f, 0.034f, 0.038f}, smoothstep(-0.08f, 0.30f, rd.y));

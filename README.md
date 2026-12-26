@@ -44,16 +44,16 @@ ctest --test-dir build
 glbmend finish raw.glb out/name --ref front.png --mirror --lod 150000,2048 --lod 20000,1024
 ```
 
-`--ref file[,azimuth[,elevation[,weight]]]` may be repeated for side and back views. Without an azimuth the tool searches for the side of the model that the picture shows; when a picture fits badly it says so. The picture needs an alpha channel that masks the object; a photo with its background is refused. A weight sets the share of a view where several views see the same spot; 0 only finds its camera and ignores its colours. A given azimuth is approximate: 270 is the glTF front (+Z), 0 the +X side, 90 the back. Give it for objects that look alike from the front and the back. If the picture looks down on the object, give the elevation as well and narrow the search, for example `--ref jug.png,270,15 --elevation-tolerance 2`.
+`--ref file[,azimuth[,elevation[,weight]]]` may be repeated for side and back views. Without an azimuth the tool searches for the side of the model that the picture shows, without an elevation also for the height it was taken from (up to 75 degrees above, `auto` skips a value); when a picture fits badly it says so, and when a second direction fits almost as well it names that one. The picture needs an alpha channel that masks the object; a photo with its background is refused. A weight sets the share of a view where several views see the same spot; 0 only finds its camera and ignores its colours. A given azimuth is approximate: 270 is the glTF front (+Z), 0 the +X side, 90 the back. Give it for objects that look alike from the front and the back. If the colours still land in the wrong place, give the elevation as well and narrow the search, for example `--ref jug.png,270,15 --elevation-tolerance 2`.
 
 ![Half a melon: the picture, the result without an angle with seeds painted on the rind, and the correct result with the elevation given](docs/images/angle.jpg)
 
-This melon shows why. Its outline is almost the same from above and from below. Left alone, the tool looked from below and painted the seeds on the rind, and because the outlines agreed (IoU 0.99) it had nothing to warn about. `--ref melon.png,auto,35 --elevation-tolerance 20` was enough to put the colours where they belong; `auto` keeps the search for the azimuth.
+This melon shows why the height matters. Its outline is almost the same from above and from below. An earlier version looked from below and painted the seeds on the rind, and because the outlines agreed (IoU 0.99) it had nothing to warn about; the elevation had to be given by hand. The tool now looks from high above as well when the first fit is not clearly good, and finds this one alone. It still prints a note when it ends up looking at an object from below.
 
 | Command | Purpose |
 |---|---|
 | `finish in.glb prefix` | whole pipeline, writes one file such as `prefix-150k.glb` for every `--lod triangles,texture` (`150000` and `150k` mean the same) and `prefix-report.json`; levels with equal triangle counts are named `prefix-20k-2048.glb` |
-| `repair in.glb out.glb` | only the surface; `--res 512 --hole 0.02 --flake 0.0085`; use `--hole 0` for openwork, wicker and foliage |
+| `repair in.glb out.glb` | only the surface; `--res 512 --hole 0.02 --flake 0.0085`; use `--hole 0` for openwork, wicker and foliage (gaps of about two grid cells are closed even then) |
 | `align model.glb ref.png` | only the camera; `--overlay file.png` shows the fit |
 | `color clean.glb out.glb` | vertex colours, for inspection |
 | `scene model.glb folder` | turntable; `--add other.glb,x,z,height,yaw` |
@@ -62,7 +62,13 @@ This melon shows why. Its outline is almost the same from above and from below. 
 
 Useful options of `finish`: `--mirror` uses the picture for the other half of a symmetric object as well (it is ignored when the shape or the fit says no; leave it out when there is lettering), `--hole 0` for objects that are meant to have holes, `--delight 0..1`, `--detail 0..1`, `--roughness`, `--metallic`, `--material r,g,b,roughness,metallic` (repeatable; each entry applies to the one material with the closest colour), `--threads n`.
 
-From C or other languages use `mk/capi.h`. `python/` holds a small ctypes package that takes and returns NumPy arrays; see `python/examples/finish_arrays.py`.
+- `--height 1.52` gives the finished model that height in metres, `--face-front` turns the side that the first picture shows to the front (+Z). Either one also puts the middle of the base at the origin.
+- When a colour spreads to a hidden part where it does not belong, paint it dark in a copy of the picture and pass that as `--spread-mask mask.png`. The dark places keep their colour where the picture shows them and are not used for anything unseen; white or transparent places work as usual. The first mask belongs to the first `--ref` and so on, `none` leaves one out.
+- To try several cameras or materials without repeating the repair, keep its result: `glbmend repair raw.glb clean.glb`, then `glbmend align clean.glb front.png --overlay check.png` as often as needed, then `glbmend finish raw.glb out/name --clean clean.glb --ref front.png,auto,35`.
+- For scripts: the exit code is 0 when everything was written and 1 after an error. With `--strict` it is 3 when all files were written but something looks wrong: a picture that does not match, or a surface that is not closed. `prefix-report.json` lists the same `warnings` and `notes`; a value that was not measured is `null`.
+- An output never replaces one of the inputs, and an older output stays as it was until the new file is complete.
+
+From C or other languages use `mk/capi.h`. `python/` holds a small ctypes package that takes and returns NumPy arrays; see `python/examples/finish_arrays.py`. The arrays of a finished model may be edited before `save`.
 
 ## The ten examples
 
@@ -84,7 +90,7 @@ glbmend finish raw.glb out/name --ref picture.png --mirror --lod 150000,2048 --l
 - `--mirror` was refused by the tool where it does not fit: the pose of the man is not symmetric.
 - All ten are watertight at both levels. The light level reached 20,000 triangles for eight of them; the plant stopped at 25,000 and the lantern, with more than 300 openings, at 30,000.
 - One model with one level takes about two minutes on a 16 core laptop.
-- Weak spots worth knowing: the shirt of the man turns into trousers too high at the back, the rim of the pot is green behind, some leaf tips take the colour of the pot, the trousers of the sitting figure have a ragged border at the side, and the backs of the lantern and the basket carry a made up pattern.
+- Weak spots worth knowing: the shirt of the man turns into trousers too high at the back, some leaf tips take the colour of the pot, the heel of the boot is partly brown behind, the trousers of the sitting figure have a ragged border at the side and show as a thin strip under the back of the tunic (a `--spread-mask` over the trousers removes it), and the backs of the lantern and the basket carry a made up pattern.
 
 ### Five more, made for a film
 
@@ -99,15 +105,16 @@ Same recipe with `--mirror` and one level, `--lod 150000,2048`. The pictures are
 | cauldron | `--metallic 0.9 --roughness 0.35` | 862,224 | 124 s |
 
 - All five are watertight at 150,000 triangles. The times were taken with 6 or 8 threads while other programs were running.
-- Weak spots: the back of the skull is one flat bone colour with a visible border, the back of the bust keeps the facets of the raw model, part of the rind turns pale behind, and the belly of the cauldron turns almost black where no picture looks.
-- Two more objects did not make it. A hand reaching down came out of the image-to-3D model as a small standing person. The tool cannot repair a wrong shape: try another seed, or turn the picture. Turned by 90 degrees, the hand came out as a hand. A slab of cheese came as a thin shell without a bottom, and there the fault is ours: the repair tore holes into walls that thin. The tool warned both times that the picture did not match the model.
+- Weak spots: the back of the bust keeps the facets of the raw model, and a narrow pale strip runs below the rim of the melon behind. The pictures on this page come from an earlier version. Since then the back of the skull lost its flat colour and its visible border, the rind goes on behind, and the belly of the cauldron is no longer almost black there.
+- Two more objects did not make it. A hand reaching down came out of the image-to-3D model as a small standing person. The tool cannot repair a wrong shape: try another seed, or turn the picture. Turned by 90 degrees, the hand came out as a hand. A slab of cheese came as a thin shell without a bottom, and the repair of that time tore holes into walls that thin. That is fixed now; the missing bottom is not ours to invent. The tool warned both times that the picture did not match the model.
 
 ## Limits
 
 - Unseen sides are a plausible guess. Add a back view when it matters.
 - A good fit of the outlines does not prove the right side. Objects that look alike from two directions need the azimuth or the elevation from you.
 - Holes wider than `--hole` that lead into a cavity stay open; a vessel keeps its mouth.
-- Repaired thin parts are at least about two grid cells thick. Large open shells with very thin walls are an exception that still has to be fixed: they can come out with holes. A higher `--res` helps a little.
+- Two walls that are less than about a grid cell apart grow together. A higher `--res` moves that limit.
+- A file with several materials becomes one mesh, and skeletons, animations and morph targets are not kept. The tool names what it leaves out.
 - Openings narrower than twice `--hole` count as damage. The tool prints a note when closing them made much of the surface.
 - Small parts that differ between model and picture, such as fingers, can receive a neighbour's colours. Several cameras then fit almost equally well, and a tiny change of the input may pick another one.
 - Draco and meshopt compressed files must be decompressed first.

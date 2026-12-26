@@ -13,7 +13,7 @@ from pathlib import Path
 
 import numpy as np
 
-__all__ = ["Camera", "Model", "RepairReport", "View", "align_camera", "finish", "project_color", "repair", "set_threads"]
+__all__ = ["Camera", "Model", "RepairReport", "Topology", "View", "align_camera", "finish", "project_color", "repair", "set_threads"]
 
 _ABI = 2
 
@@ -37,6 +37,12 @@ class _RepairOptions(C.Structure):
 class RepairReport(C.Structure):
     _fields_ = [("struct_size", C.c_uint32), ("watertight", C.c_int32), ("triangles", C.c_int64), ("components", C.c_int64), ("open_edges", C.c_int64), ("nonmanifold_edges", C.c_int64),
                 ("deviation_p99", C.c_double), ("deviation_max", C.c_double), ("coverage_p95", C.c_double), ("coverage_p99", C.c_double), ("seconds", C.c_double)]
+
+
+class Topology(C.Structure):
+    """`closed_manifold`: no open or shared edges, and no two parts that touch in one point."""
+
+    _fields_ = [("struct_size", C.c_uint32), ("closed_manifold", C.c_int32)] + [(n, C.c_int64) for n in ("triangles", "components", "open_edges", "nonmanifold_edges", "misoriented_edges", "touching_points")]
 
 
 class _View(C.Structure):
@@ -85,6 +91,9 @@ _model_pos, _model_nrm, _model_uv = (_bind(n, _FP, _P) for n in ("mk_model_posit
 _model_faces = _bind("mk_model_faces", _UP, _P)
 _model_tex_size = _bind("mk_model_texture_size", C.c_int32, _P)
 _model_texture = _bind("mk_model_texture", _I, _P, _I, _P)
+_model_set_geometry = _bind("mk_model_set_geometry", _I, _P, _P, _P, _P, _S, _P, _S)
+_model_set_texture = _bind("mk_model_set_texture", _I, _P, _I, _P, C.c_int32)
+_model_topology = _bind("mk_model_topology", _I, _P, C.POINTER(Topology))
 _model_save = _bind("mk_model_save", _I, _P, C.c_char_p)
 _model_free = _bind("mk_model_free", None, _P)
 
@@ -112,11 +121,26 @@ def _array(ptr, count, width, dtype):
     return np.ctypeslib.as_array(ptr, shape=(count, width)).astype(dtype, copy=True)
 
 
+def _floats(a, width, name):
+    a = np.ascontiguousarray(a, dtype=np.float32)
+    if a.ndim != 2 or a.shape[1] != width:
+        raise ValueError(f"{name} must have shape (n, {width})")
+    return a
+
+
+def _faces(faces, vertex_count):
+    """uint32 copy. Checked before the conversion, which would round fractions and wrap large numbers."""
+    f = np.asarray(faces)
+    if f.ndim != 2 or f.shape[1] != 3 or f.dtype.kind not in "iu":
+        raise ValueError("faces must be whole numbers of shape (n, 3)")
+    if f.size and not (0 <= int(f.min()) and int(f.max()) < vertex_count):
+        raise ValueError("face index out of range")
+    return np.ascontiguousarray(f, dtype=np.uint32)
+
+
 def _mesh(vertices, faces) -> _Handle:
-    v = np.ascontiguousarray(vertices, dtype=np.float32)
-    f = np.ascontiguousarray(faces, dtype=np.uint32)
-    if v.ndim != 2 or v.shape[1] != 3 or f.ndim != 2 or f.shape[1] != 3:
-        raise ValueError("vertices and faces must have shape (n, 3)")
+    v = _floats(vertices, 3, "vertices")
+    f = _faces(faces, len(v))
     out = _P()
     _check(_mesh_create(v.ctypes.data, len(v), f.ctypes.data, len(f), C.byref(out)))
     return _Handle(out, _mesh_free)
@@ -126,7 +150,7 @@ def _mesh(vertices, faces) -> _Handle:
 class View:
     """RGBA picture (uint8, alpha masks the object) and its approximate direction in degrees.
 
-    An `azimuth` of `float("nan")` lets the fit search for the direction.
+    An `azimuth` or `elevation` of `float("nan")` lets the fit search for it.
 
     `weight` is the share against other views that see the same spot; 0 ignores the colours.
     """
@@ -145,6 +169,12 @@ class View:
 
 @dataclass
 class Model:
+    """Finished model. The arrays may be edited; `save` writes what they hold at that moment.
+
+    After a change of the shape bring `normals` up to date as well. The normal map was made for the
+    original surface and is not computed again.
+    """
+
     vertices: np.ndarray
     normals: np.ndarray
     uvs: np.ndarray
@@ -156,7 +186,32 @@ class Model:
     report: RepairReport | None
     _handle: _Handle
 
+    def _sync(self) -> None:
+        v, n, t = _floats(self.vertices, 3, "vertices"), _floats(self.normals, 3, "normals"), _floats(self.uvs, 2, "uvs")
+        if not len(v) == len(n) == len(t):
+            raise ValueError("vertices, normals and uvs must have the same length")
+        f = _faces(self.faces, len(v))
+        textures = []
+        for name in ("base_color", "normal_map", "orm"):
+            a = np.ascontiguousarray(getattr(self, name))
+            if a.dtype != np.uint8 or a.ndim != 3 or a.shape[2] != 3 or a.shape[0] != a.shape[1]:
+                raise ValueError(f"{name} must be a uint8 array of shape (size, size, 3)")
+            textures.append(a)
+        _check(_model_set_geometry(self._handle.ptr, v.ctypes.data, n.ctypes.data, t.ctypes.data, len(v), f.ctypes.data, len(f)))
+        for k, a in enumerate(textures):
+            _check(_model_set_texture(self._handle.ptr, k, a.ctypes.data, len(a)))
+
+    @property
+    def topology(self) -> Topology:
+        """Of the arrays as they are now; `report` describes the surface before the simplification."""
+        self._sync()
+        t = Topology(struct_size=C.sizeof(Topology))
+        _check(_model_topology(self._handle.ptr, C.byref(t)))
+        return t
+
     def save(self, path) -> None:
+        """Writes a GLB with the present arrays. Missing folders are created."""
+        self._sync()
         _check(_model_save(self._handle.ptr, os.fsencode(path)))
 
 
@@ -210,7 +265,14 @@ def project_color(vertices, faces, views, **options) -> np.ndarray:
 
 def finish(vertices, faces, views, *, repair_options=None, color_options=None, already_clean=False, **bake_options) -> Model:
     """Whole pipeline: raw arrays and pictures in, textured low-poly model out."""
-    rep = None
+    rep, views = None, tuple(views)  # may be a generator
+    # Everything that can be wrong with the arguments shows before the long computation.
+    if not views:
+        raise ValueError("at least one view is needed")
+    for v in views:
+        v._native()
+    _apply(_ColorOptions(), color_options or {})
+    _apply(_BakeOptions(), bake_options)
     if not already_clean:
         vertices, faces, rep = repair(vertices, faces, **(repair_options or {}))
     c = _project_handle(_mesh(vertices, faces), views, color_options or {})

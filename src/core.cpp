@@ -2,7 +2,9 @@
 #include "mk/image.hpp"
 #include "mk/mesh.hpp"
 #include "mk/parallel.hpp"
+#include <chrono>
 #include <cstring>
+#include <functional>
 #include <map>
 #include <numeric>
 #include <stdexcept>
@@ -53,6 +55,56 @@ std::vector<unsigned char> readFile(const std::string& path) {
     if (got != b.size()) throw std::runtime_error("cannot read " + path);
     return b;
 }
+void writeFile(const std::string& path, std::initializer_list<std::pair<const void*, size_t>> blocks) {
+    namespace fs = std::filesystem;
+    std::error_code ec;
+    fs::path to = toPath(path);
+    if (fs::is_symlink(to, ec)) { // the link stays, its target changes
+        fs::path real = fs::weakly_canonical(to, ec);
+        if (!ec) to = real;
+    }
+    const auto kind = fs::status(to, ec).type();
+    const bool fresh = kind == fs::file_type::not_found, regular = kind == fs::file_type::regular; // else a device or a pipe
+    if (regular) { // write protected, or in use by a program that does not share it
+        std::FILE* f = openFile(fromPath(to), "r+b");
+        if (!f) throw std::runtime_error("cannot write " + path);
+        std::fclose(f);
+    }
+    fs::path tmp = to;
+    if (fresh || regular) {
+        static std::atomic<unsigned> count{0};
+        tmp += "." + std::to_string(std::chrono::system_clock::now().time_since_epoch().count() % 1000000007) + "-" + std::to_string(count++) + ".part";
+    }
+    std::FILE* f = openFile(fromPath(tmp), "wb");
+    if (!f) throw std::runtime_error("cannot write " + path);
+    bool ok = true;
+    for (auto& b : blocks) ok = ok && (!b.second || std::fwrite(b.first, 1, b.second, f) == b.second);
+    ok = std::fclose(f) == 0 && ok;
+    if (tmp == to) {
+        if (!ok) throw std::runtime_error("short write " + path);
+        return;
+    }
+    if (ok) {
+        fs::rename(tmp, to, ec);
+        // Windows: virus scanners and indexers hold new files for a moment.
+        for (int k = 0; ec && k < 20; k++) {
+            std::this_thread::sleep_for(std::chrono::milliseconds(50));
+            fs::rename(tmp, to, ec);
+        }
+        if (!ec) return;
+    }
+    std::error_code ignored;
+    fs::remove(tmp, ignored);
+    throw std::runtime_error(ok ? "cannot replace " + path + " (is it open in another program?)" : "short write " + path);
+}
+bool isFile(const std::string& path) {
+    std::error_code ec;
+    return std::filesystem::is_regular_file(toPath(path), ec);
+}
+bool sameFile(const std::string& a, const std::string& b) {
+    std::error_code ec;
+    return std::filesystem::equivalent(toPath(a), toPath(b), ec) && !ec;
+}
 void createParentFolder(const std::string& file) {
     std::filesystem::path dir = toPath(file).parent_path();
     std::error_code ec;
@@ -68,6 +120,11 @@ V4 Image::sample(float x, float y) const {
     int ix = int(fx), iy = int(fy);
     float tx = x - fx, ty = y - fy;
     return lerp(lerp(clamped(ix, iy), clamped(ix + 1, iy), tx), lerp(clamped(ix, iy + 1), clamped(ix + 1, iy + 1), tx), ty);
+}
+
+V4 Image::texture(V2 t) const {
+    auto wrap = [](float v) { return v >= 0 && v <= 1 ? v : v - std::floor(v); };
+    return sample(wrap(t.x) * float(w), wrap(t.y) * float(h));
 }
 
 static Image fromBytes(const uint8_t* d, int w, int h) {
@@ -109,11 +166,7 @@ std::vector<uint8_t> encodePng(const Image& im, bool alpha) {
 }
 void savePng(const std::string& path, const Image& im, bool alpha) {
     auto b = encodePng(im, alpha);
-    FILE* f = openFile(path, "wb");
-    if (!f) throw std::runtime_error("cannot write " + path);
-    size_t n = std::fwrite(b.data(), 1, b.size(), f);
-    std::fclose(f);
-    if (n != b.size()) throw std::runtime_error("short write " + path);
+    writeFile(path, {{b.data(), b.size()}});
 }
 Image resizeBox(const Image& im, int k) {
     if (k <= 1) return im;
@@ -331,6 +384,71 @@ void compact(Mesh& m) {
     apply(m.tan);
 }
 
+// Triangles around a vertex that hang together by edges form a fan. Calls f(vertex, triangles, fan of
+// each, number of fans) for every vertex with more than one.
+static void pinchedVertices(const Mesh& m, const std::function<void(size_t, const std::vector<uint32_t>&, const std::vector<int>&, int)>& f) {
+    std::vector<uint32_t> start(m.pos.size() + 1, 0), inc(m.idx.size());
+    for (uint32_t i : m.idx) start[i + 1]++;
+    for (size_t i = 1; i < start.size(); i++) start[i] += start[i - 1];
+    std::vector<uint32_t> at(start.begin(), start.end() - 1);
+    for (size_t i = 0; i < m.idx.size(); i++) inc[at[m.idx[i]]++] = uint32_t(i / 3);
+    std::vector<uint32_t> tris;
+    std::vector<int> fan;
+    std::vector<size_t> stack;
+    for (size_t v = 0; v < m.pos.size(); v++) {
+        const size_t n = start[v + 1] - start[v];
+        if (n < 2) continue;
+        tris.assign(inc.begin() + start[v], inc.begin() + start[v + 1]);
+        fan.assign(n, -1);
+        int fans = 0;
+        for (size_t s = 0; s < n; s++) {
+            if (fan[s] >= 0) continue;
+            fan[s] = fans;
+            stack.assign(1, s);
+            while (!stack.empty()) {
+                const uint32_t* ta = &m.idx[size_t(tris[stack.back()]) * 3];
+                stack.pop_back();
+                for (size_t b = 0; b < n; b++) {
+                    if (fan[b] >= 0) continue;
+                    const uint32_t* tb = &m.idx[size_t(tris[b]) * 3];
+                    int shared = 0;
+                    for (int i = 0; i < 3; i++)
+                        for (int j = 0; j < 3; j++) shared += ta[i] == tb[j];
+                    if (shared >= 2) { fan[b] = fans; stack.push_back(b); }
+                }
+            }
+            fans++;
+        }
+        if (fans > 1) f(v, tris, fan, fans);
+    }
+}
+
+size_t splitPinchedVertices(Mesh& in) {
+    Mesh m = weldPositions(in);
+    std::vector<std::pair<uint32_t, std::vector<uint32_t>>> loose; // vertex, triangles of one fan
+    size_t found = 0;
+    pinchedVertices(m, [&](size_t v, const std::vector<uint32_t>& tris, const std::vector<int>& fan, int fans) {
+        std::vector<std::vector<uint32_t>> f(static_cast<size_t>(fans));
+        for (size_t i = 0; i < tris.size(); i++) f[size_t(fan[i])].push_back(tris[i]);
+        const size_t stays = size_t(std::max_element(f.begin(), f.end(), [](auto& a, auto& b) { return a.size() < b.size(); }) - f.begin());
+        for (size_t k = 0; k < f.size(); k++) if (k != stays) loose.push_back({uint32_t(v), std::move(f[k])});
+        found++;
+    });
+    if (!found) return 0;
+    for (auto& [v, tris] : loose) {
+        const uint32_t copy = uint32_t(m.pos.size());
+        const V3 p = m.pos[v];
+        V3 mid{0, 0, 0};
+        for (uint32_t t : tris) for (size_t k = 0; k < 3; k++) mid += (m.pos[m.idx[size_t(t) * 3 + k]] - p) / float(tris.size() * 3);
+        m.pos.push_back(p + mid * 0.05f);
+        if (!m.nrm.empty()) m.nrm.push_back(V3(m.nrm[v]));
+        if (!m.col.empty()) m.col.push_back(V3(m.col[v]));
+        for (uint32_t t : tris) for (size_t k = 0; k < 3; k++) if (m.idx[size_t(t) * 3 + k] == v) m.idx[size_t(t) * 3 + k] = copy;
+    }
+    in = std::move(m);
+    return found;
+}
+
 Topology analyzeTopology(const Mesh& in) {
     Mesh m = weldPositions(in);
     Topology r;
@@ -363,38 +481,7 @@ Topology analyzeTopology(const Mesh& in) {
         i = j;
     }
     r.euler = (long long)r.vertices - (long long)edges + (long long)r.triangles;
-    // A vertex is non-manifold when its incident triangles form more than one fan.
-    std::vector<uint32_t> start(m.pos.size() + 1, 0), inc(m.idx.size());
-    for (uint32_t i : m.idx) start[i + 1]++;
-    for (size_t i = 1; i < start.size(); i++) start[i] += start[i - 1];
-    std::vector<uint32_t> at(start.begin(), start.end() - 1);
-    for (size_t i = 0; i < m.idx.size(); i++) inc[at[m.idx[i]]++] = uint32_t(i / 3);
-    for (size_t v = 0; v < m.pos.size(); v++) {
-        size_t n = start[v + 1] - start[v];
-        if (n < 2) continue;
-        std::vector<uint8_t> seen(n, 0);
-        std::vector<size_t> stack{0};
-        seen[0] = 1;
-        size_t cnt = 1;
-        while (!stack.empty()) {
-            size_t a = stack.back();
-            stack.pop_back();
-            const uint32_t* ta = &m.idx[size_t(inc[start[v] + a]) * 3];
-            for (size_t b = 0; b < n; b++) {
-                if (seen[b]) continue;
-                const uint32_t* tb = &m.idx[size_t(inc[start[v] + b]) * 3];
-                int shared = 0;
-                for (int i = 0; i < 3; i++)
-                    for (int j = 0; j < 3; j++) shared += ta[i] == tb[j];
-                if (shared >= 2) {
-                    seen[b] = 1;
-                    cnt++;
-                    stack.push_back(b);
-                }
-            }
-        }
-        if (cnt < n) r.nonManifoldVertices++;
-    }
+    pinchedVertices(m, [&](size_t, const std::vector<uint32_t>&, const std::vector<int>&, int) { r.nonManifoldVertices++; });
     for (size_t t = 0; t < m.idx.size(); t += 3) {
         D3 a(m.pos[m.idx[t]]), b(m.pos[m.idx[t + 1]]), c(m.pos[m.idx[t + 2]]);
         r.volume += dot(a, cross(b, c)) / 6;

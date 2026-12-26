@@ -31,7 +31,7 @@ struct Warp {
 };
 
 struct FitOptions {
-    double azimuth = 270, elevation = 0; // an azimuth that is not a number is searched for
+    double azimuth = 270, elevation = 0; // what is not a number is searched for: the azimuth on the whole circle, the elevation up to 75 degrees
     double azimuthTolerance = 15, elevationTolerance = 25; // degrees the fit may move freely
     bool edges = true;
     bool elastic = true;
@@ -46,6 +46,8 @@ struct FitReport {
     bool doubtful = false;     // the silhouettes do not agree: probably a wrong direction or another object
     double betterAzimuth = -1; // when doubtful: a direction that fits clearly better, or -1
     double rivalAzimuth = -1;  // after a search: another direction that fits almost as well, or -1
+    double rivalElevation = 1e9; // its elevation when that differs as well, else 1e9
+    bool fromBelow = false;    // the elevation was searched for and the result looks up at the object
 };
 
 struct FitResult {

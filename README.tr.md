@@ -20,15 +20,17 @@ cmake --build build
 glbmend finish ham.glb cikti/ad --ref on.png --mirror --lod 150000,2048
 ```
 
-`--ref dosya[,azimut[,yükseklik[,ağırlık]]]` yan ve arka görseller için yinelenebilir. Azimut verilmezse araç, görselin modelin hangi yanını gösterdiğini kendisi arar; görsel uymuyorsa uyarır. Ağırlık, aynı yeri gösteren görseller arasındaki paydır; 0 verilen görselin yalnız kamerası bulunur, renkleri kullanılmaz. Görselin alfa kanalı nesneyi maskelemelidir. 270 ön (+Z), 0 +X yanı, 90 arkadır; önü ve arkası birbirine benzeyen nesnede azimutu verin. Görsel nesneye yukarıdan bakıyorsa yüksekliği de verin.
+`--ref dosya[,azimut[,yükseklik[,ağırlık]]]` yan ve arka görseller için yinelenebilir. Azimut verilmezse araç, görselin modelin hangi yanını gösterdiğini, yükseklik verilmezse ne kadar yukarıdan çekildiğini (75 dereceye kadar) kendisi arar. Görsel uymuyorsa uyarır, ikinci bir yön de neredeyse aynı oturuyorsa onu söyler. Ağırlık, aynı yeri gösteren görseller arasındaki paydır; 0 verilen görselin yalnız kamerası bulunur, renkleri kullanılmaz. Görselin alfa kanalı nesneyi maskelemelidir. 270 ön (+Z), 0 +X yanı, 90 arkadır; önü ve arkası birbirine benzeyen nesnede azimutu verin. Renkler yine yanlış yere düşerse yüksekliği de verin.
 
 ![Yarım kavun: fotoğraf, açı verilmeden çıkan yanlış sonuç, açı verilince çıkan doğru sonuç](docs/images/angle.jpg)
 
-Yarım kavunun dış çizgisi üstten ve alttan neredeyse aynı. Açı verilmeyince araç alttan baktı, çekirdekleri kabuğa boyadı ve çizgiler tuttuğu için uyarmadı. `--ref kavun.png,auto,35 --elevation-tolerance 20` sorunu çözdü.
+Yarım kavunun dış çizgisi üstten ve alttan neredeyse aynı. Aracın önceki hâli alttan baktı, çekirdekleri kabuğa boyadı ve çizgiler tuttuğu için uyarmadı; açıyı elle vermek gerekti. Şimdi ilk uyum yeterince iyi değilse yukarıdan da bakıyor ve bunu kendisi buluyor.
 
 `--mirror` simetrik nesnede aynı görseli öbür yarı için de kullanır; şekil simetrik değilse kendisi vazgeçer, üzerinde yazı olan nesnede kullanmayın. Fener, sepet, bitki gibi bilerek delikli nesnelerde `--hole 0` verin.
 
-Görünmeyen yüzler tahmindir; önemliyse arka görsel ekleyin. Ayrıntılar İngilizce [README](README.md) dosyasında, yöntemler [docs/ALGORITHMS.md](docs/ALGORITHMS.md) içinde. Lisans: MIT.
+`--height 1.52` bitmiş modeli o boya (metre) getirir, `--face-front` fotoğrafın gösterdiği yüzü öne (+Z) çevirir; ikisi de tabanın ortasını başlangıç noktasına koyar. Toplu işte `--strict` kullanın: dosyalar yazıldı ama bir şey şüpheliyse çıkış kodu 3 olur, hata varsa 1. Uyarılar `ad-report.json` içinde de yazar.
+
+Görünmeyen yüzler tahmindir; önemliyse arka görsel ekleyin. Bir renk arkada yanlış yere yayılıyorsa görselin kopyasında o bölgeyi siyaha boyayıp `--spread-mask maske.png` ile verin: renk göründüğü yerde kalır, görünmeyen yüze taşınmaz. Ayrıntılar İngilizce [README](README.md) dosyasında, yöntemler [docs/ALGORITHMS.md](docs/ALGORITHMS.md) içinde. Lisans: MIT.
 
 ## Claude'un notu
 

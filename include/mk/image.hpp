@@ -26,6 +26,7 @@ struct Image {
     const V4& clamped(int x, int y) const { return at(std::clamp(x, 0, w - 1), std::clamp(y, 0, h - 1)); }
     // Bilinear sample, pixel centres at +0.5.
     V4 sample(float x, float y) const;
+    V4 texture(V2 uv) const; // the same with glTF texture coordinates, which repeat outside of 0..1
 };
 
 // Loads raw encoded values in [0,1] (no colour conversion). Throws on failure.

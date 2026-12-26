@@ -356,6 +356,8 @@ double outlineGap(const ModelMaps& mm, const RefMaps& r) {
 
 // Right directions of real models came to 0.3 to 0.9 % of the size, wrong ones to 0.9 to 5 %.
 constexpr double kLookAroundOutline = 0.5, kDoubtfulOutline = 1.5;
+// A second pose must be this much better to replace the level one; a short search may still miss by the slack.
+constexpr double kClearlyBetter = 0.93, kSearchSlack = 1.25;
 
 struct Score { double loss, iou, edge; };
 
@@ -492,6 +494,8 @@ std::string maskProblem(const Image& im) {
 
 FitResult fitCamera(const Mesh& full, const Image& ref, const FitOptions& given) {
     FitOptions opt = given;
+    const bool searched = !std::isfinite(opt.azimuth), anyElevation = !std::isfinite(opt.elevation);
+    if (anyElevation) opt.elevation = 0;
     std::string problem = maskProblem(ref);
     if (!problem.empty()) throw std::runtime_error(problem);
     FitResult out;
@@ -599,61 +603,96 @@ FitResult fitCamera(const Mesh& full, const Image& ref, const FitOptions& given)
             for (auto& q : best) std::printf("  direction %.0f, elevation %.0f: loss %.4f\n", q.az, q.el, q.loss);
         return best;
     };
-    const bool searched = !std::isfinite(opt.azimuth);
-    double searchedElevation = opt.elevation;
-    if (searched) {
-        auto found = searchCircle();
-        opt.azimuth = found[0].az;
-        // The starts below cover 6 degrees to either side; let one of them begin at this elevation.
-        searchedElevation = std::clamp(found[0].el, opt.elevation - opt.elevationTolerance, opt.elevation + opt.elevationTolerance);
-        if (found.size() > 1 && found[1].loss < found[0].loss * 1.15) out.report.rivalAzimuth = found[1].az;
+    struct Start { double d, el; };
+    struct Pose { double loss = 1e30; FitCamera cam; double azimuth = 0, rival = -1; };
+    // Fits the camera around opt.elevation, and around opt.azimuth or, after a search, any direction.
+    // Gives up when the search finds nothing below `limit`. The loss is free of the penalties, so
+    // that poses found around different elevations compare.
+    auto fitPose = [&](double limit) {
+        Pose p;
+        p.azimuth = opt.azimuth;
+        double startElevation = opt.elevation;
+        if (searched) {
+            auto found = searchCircle();
+            if (found[0].loss > limit) return p;
+            p.azimuth = opt.azimuth = found[0].az;
+            // The starts below cover 6 degrees to either side; let one of them begin at this elevation.
+            startElevation = std::clamp(found[0].el, opt.elevation - opt.elevationTolerance, opt.elevation + opt.elevationTolerance);
+            if (found.size() > 1 && found[1].loss < found[0].loss * 1.15) p.rival = found[1].az;
+        }
+        std::vector<Start> starts;
+        for (double d : {1.6, 2.6, 5.0})
+            for (double e : {-1.0, 1.0}) starts.push_back({d * diag / 1.5, startElevation + e * std::min(6.0, opt.elevationTolerance)});
+        std::vector<std::pair<double, std::vector<double>>> res(starts.size());
+        parallelFor(starts.size(), 1, [&](size_t bi, size_t ei, int) {
+            for (size_t i = bi; i < ei; i++) {
+                FitCamera c = initial(starts[i].d, starts[i].el, r1);
+                auto x = pack(c);
+                auto f = objective(r1, c, opt.edges);
+                nelderMead(x, {0.4, 0.4, 0.2, 0.5, 0.4, 0.2, 0.2}, 160, f);
+                double v = nelderMead(x, {0.2, 0.2, 0.2, 0.4, 0.2, 0.1, 0.1}, 140, f);
+                res[i] = {v, x};
+            }
+        });
+        std::sort(res.begin(), res.end(), [](auto& p, auto& q) { return p.first < q.first; });
+        if (opt.verbose)
+            for (auto& q : res) {
+                FitCamera c = unpack(q.second, initial(2, 0, r1));
+                std::printf("  start result: loss %.4f az %.2f el %.2f roll %.2f dist %.2f fov %.1f\n", q.first, c.azimuth, c.elevation, c.roll, c.distance, c.fovDegrees());
+            }
+        // Refine the best candidates at twice the resolution.
+        const FitCamera t = initial(50, opt.elevation, r2);
+        size_t nr = std::min<size_t>(3, res.size());
+        std::vector<std::pair<double, FitCamera>> fine(nr);
+        parallelFor(nr, 1, [&](size_t bi, size_t ei, int) {
+            for (size_t i = bi; i < ei; i++) {
+                FitCamera low = t;
+                low.w = r1.w;
+                low.h = r1.h;
+                FitCamera c = unpack(res[i].second, low).scaled(s2 / s1);
+                c.w = t.w;
+                c.h = t.h;
+                auto x = pack(c);
+                double v = nelderMead(x, {0.1, 0.1, 0.1, 0.2, 0.1, 0.05, 0.05}, 160, objective(r2, t, opt.edges));
+                fine[i] = {v, unpack(x, t)};
+            }
+        });
+        std::sort(fine.begin(), fine.end(), [](auto& p, auto& q) { return p.first < q.first; });
+        p.cam = fine[0].second;
+        p.loss = evaluate(m, p.cam, r2, opt.edges).loss;
+        return p;
+    };
+    Pose pose = fitPose(1e30);
+    out.report.rivalAzimuth = pose.rival;
+    if (anyElevation) {
+        // Seen from below and from above many objects have the same outline, and a level start then
+        // ends on the wrong side. Look again from high above when the first fit is not clearly good.
+        const double el = pose.cam.elevation, gap = outlineGap(modelMaps(m, pose.cam, false, true), r2) * 100;
+        if (gap > kLookAroundOutline || el < -10 || el > opt.elevationTolerance - 5) {
+            const FitOptions level = opt;
+            opt.elevation = 50;
+            opt.elevationTolerance = 25;
+            Pose high = fitPose(evaluate(m, pose.cam.scaled(s1 / s2), r1, opt.edges).loss * kSearchSlack);
+            if (opt.verbose && high.loss < 1e30) std::printf("  from above: azimuth %.0f elevation %.0f loss %.4f, level: azimuth %.0f elevation %.0f loss %.4f\n", high.cam.azimuth, high.cam.elevation, high.loss, pose.cam.azimuth, pose.cam.elevation, pose.loss);
+            const bool better = high.loss < pose.loss * kClearlyBetter, close = std::max(high.loss, pose.loss) < std::min(high.loss, pose.loss) * 1.15;
+            const bool apart = std::fabs(high.cam.elevation - el) > 12 || std::fabs(std::remainder(high.cam.azimuth - pose.cam.azimuth, 360.0)) > 25;
+            const FitCamera other = better ? pose.cam : high.cam;
+            if (better) {
+                pose = high;
+                out.report.rivalAzimuth = high.rival;
+            } else opt = level;
+            if (close && apart) {
+                out.report.rivalAzimuth = std::fmod(std::fmod(other.azimuth, 360.0) + 360, 360.0);
+                out.report.rivalElevation = other.elevation;
+            }
+        }
+        out.report.fromBelow = pose.cam.elevation < -10;
     }
-
-    FitCamera base = initial(50, opt.elevation, r2);
-    Score before = evaluate(m, base, r2, true);
+    opt.azimuth = pose.azimuth;
+    FitCamera cam = pose.cam;
+    Score before = evaluate(m, initial(50, opt.elevation, r2), r2, true);
     out.report.iouBefore = before.iou;
     out.report.edgeBefore = before.edge / r2.h * 100;
-
-    struct Start { double d, el; };
-    std::vector<Start> starts;
-    for (double d : {1.6, 2.6, 5.0})
-        for (double e : {-1.0, 1.0}) starts.push_back({d * diag / 1.5, searchedElevation + e * std::min(6.0, opt.elevationTolerance)});
-    std::vector<std::pair<double, std::vector<double>>> res(starts.size());
-    parallelFor(starts.size(), 1, [&](size_t bi, size_t ei, int) {
-        for (size_t i = bi; i < ei; i++) {
-            FitCamera c = initial(starts[i].d, starts[i].el, r1);
-            auto x = pack(c);
-            auto f = objective(r1, c, opt.edges);
-            nelderMead(x, {0.4, 0.4, 0.2, 0.5, 0.4, 0.2, 0.2}, 160, f);
-            double v = nelderMead(x, {0.2, 0.2, 0.2, 0.4, 0.2, 0.1, 0.1}, 140, f);
-            res[i] = {v, x};
-        }
-    });
-    std::sort(res.begin(), res.end(), [](auto& p, auto& q) { return p.first < q.first; });
-    if (opt.verbose)
-        for (auto& q : res) {
-            FitCamera c = unpack(q.second, initial(2, 0, r1));
-            std::printf("  start result: loss %.4f az %.2f el %.2f roll %.2f dist %.2f fov %.1f\n", q.first, c.azimuth, c.elevation, c.roll, c.distance, c.fovDegrees());
-        }
-    // Refine the best candidates at twice the resolution.
-    size_t nr = std::min<size_t>(3, res.size());
-    std::vector<std::pair<double, FitCamera>> fine(nr);
-    parallelFor(nr, 1, [&](size_t bi, size_t ei, int) {
-        for (size_t i = bi; i < ei; i++) {
-            FitCamera t = base;
-            FitCamera low = base;
-            low.w = r1.w;
-            low.h = r1.h;
-            FitCamera c = unpack(res[i].second, low).scaled(s2 / s1);
-            c.w = t.w;
-            c.h = t.h;
-            auto x = pack(c);
-            double v = nelderMead(x, {0.1, 0.1, 0.1, 0.2, 0.1, 0.05, 0.05}, 160, objective(r2, t, opt.edges));
-            fine[i] = {v, unpack(x, t)};
-        }
-    });
-    std::sort(fine.begin(), fine.end(), [](auto& p, auto& q) { return p.first < q.first; });
-    FitCamera cam = fine[0].second;
     Score sc = evaluate(m, cam, r2, true);
     out.report.iouCamera = out.report.iouAfter = sc.iou;
     out.report.edgeCamera = out.report.edgeAfter = sc.edge / r2.h * 100;

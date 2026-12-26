@@ -98,6 +98,129 @@ void modeFilter(std::vector<RegionId>& lab, int w, int h, int r, int nl) {
     lab.swap(o);
 }
 
+// Smooth random field in space with mean 0 and standard deviation 1; `p` in lattice units.
+float cloud(V3 p, uint32_t seed) {
+    const float f[3] = {std::floor(p.x), std::floor(p.y), std::floor(p.z)};
+    float t[3] = {p.x - f[0], p.y - f[1], p.z - f[2]}, s = 0, w2 = 0;
+    for (float& x : t) x = x * x * x * (x * (x * 6 - 15) + 10);
+    for (uint32_t c = 0; c < 8; c++) {
+        const float w = (c & 1 ? t[0] : 1 - t[0]) * (c & 2 ? t[1] : 1 - t[1]) * (c & 4 ? t[2] : 1 - t[2]);
+        const uint32_t x = uint32_t(int32_t(f[0])) + (c & 1), y = uint32_t(int32_t(f[1])) + (c >> 1 & 1), z = uint32_t(int32_t(f[2])) + (c >> 2);
+        s += w * (rnd(x * 73856093u ^ y * 19349663u ^ z * 83492791u, seed) * 2 - 1);
+        w2 += w * w;
+    }
+    return s / std::sqrt(w2 / 3); // the same contrast on the lattice points and between them
+}
+
+// What the seen side of an object says about its hidden side. Most objects keep their material when
+// they are turned: the foot of a pot is iron and its belly bronze all the way round, the cut face of
+// a melon looks up and its rind looks down. Every seen vertex votes for its material at its height,
+// slope and distance from the middle. Votes of one direction must predict what the others show,
+// else (a head has a face on one side only) the profile keeps quiet.
+struct Profile {
+    static constexpr int kH = 64, kN = 10, kR = 12, kBins = kH * kN * kR, kSectors = 8;
+    struct Place { float h, n, r; };
+    int kinds = 0;
+    std::vector<float> trust; // per kind, 0..1: how reliably the profile tells where it is not
+    std::vector<float> votes; // per bin and kind
+    std::vector<float> level; // per height and kind: its share of everything seen there
+    float quiet = 0;          // fewer votes than this say nothing
+
+    static void soften(std::vector<float>& v, int kinds) {
+        const size_t K = size_t(kinds);
+        const int size[3] = {kH, kN, kR}, step[3] = {kN * kR, kR, 1}, rounds[3] = {3, 2, 2};
+        std::vector<float> o(v.size());
+        for (int ax = 0; ax < 3; ax++)
+            for (int it = 0; it < rounds[ax]; it++) {
+                for (int i = 0; i < kBins; i++) {
+                    const int at = i / step[ax] % size[ax], lo = at ? i - step[ax] : i, hi = at + 1 < size[ax] ? i + step[ax] : i;
+                    for (size_t k = 0; k < K; k++) o[size_t(i) * K + k] = 0.25f * (v[size_t(lo) * K + k] + v[size_t(hi) * K + k]) + 0.5f * v[size_t(i) * K + k];
+                }
+                v.swap(o);
+            }
+    }
+    static int bin(const Place& p) {
+        auto cell = [](float x, int n) { return std::clamp(int(x * float(n)), 0, n - 1); };
+        return (cell(p.h, kH) * kN + cell(p.n, kN)) * kR + cell(p.r, kR);
+    }
+    // Share of the votes for every kind at a place; false when hardly anything was seen like it.
+    static bool ask(const std::vector<float>& v, int kinds, float quiet, const Place& p, float* share) {
+        const float x[3] = {p.h * kH - 0.5f, p.n * kN - 0.5f, p.r * kR - 0.5f};
+        const int size[3] = {kH, kN, kR};
+        int lo[3], hi[3];
+        float t[3], sum = 0;
+        for (int a = 0; a < 3; a++) {
+            const int f = int(std::floor(x[a]));
+            t[a] = x[a] - float(f);
+            lo[a] = std::clamp(f, 0, size[a] - 1);
+            hi[a] = std::clamp(f + 1, 0, size[a] - 1);
+        }
+        std::fill(share, share + kinds, 0.f);
+        for (int c = 0; c < 8; c++) {
+            const float w = (c & 1 ? t[0] : 1 - t[0]) * (c & 2 ? t[1] : 1 - t[1]) * (c & 4 ? t[2] : 1 - t[2]);
+            const float* q = &v[size_t((((c & 1 ? hi[0] : lo[0]) * kN + (c & 2 ? hi[1] : lo[1])) * kR + (c & 4 ? hi[2] : lo[2])) * kinds)];
+            for (int k = 0; k < kinds; k++) share[k] += w * q[k];
+        }
+        for (int k = 0; k < kinds; k++) sum += share[k];
+        if (!(sum > quiet)) return false;
+        for (int k = 0; k < kinds; k++) share[k] /= sum;
+        return true;
+    }
+    // 0: this kind may well be here, 1: clearly another one is. The last kind stands for surface
+    // that must not be repeated: where it leads the votes, nobody knows what is there instead.
+    static float against(const float* share, int kinds, int k) {
+        const float* top = std::max_element(share, share + kinds);
+        return top == share + kinds - 1 ? 0.f : std::clamp((*top - share[k] - 0.2f) / 0.6f, 0.f, 1.f);
+    }
+    // kind[i]: -1 where vertex i does not vote. sector: direction from the middle, 0..kSectors-1.
+    void learn(const std::vector<Place>& at, const std::vector<int>& kind, const std::vector<uint8_t>& sector, const std::vector<float>& weight, int count) {
+        kinds = count;
+        trust.assign(size_t(count), 0.f);
+        const size_t K = size_t(kinds), all = size_t(kBins) * K;
+        std::vector<std::vector<float>> part(kSectors, std::vector<float>(all, 0.f));
+        double total = 0;
+        for (size_t i = 0; i < at.size(); i++)
+            if (kind[i] >= 0) {
+                part[sector[i]][size_t(bin(at[i])) * K + size_t(kind[i])] += weight[i];
+                total += weight[i];
+            }
+        parallelFor(kSectors, 1, [&](size_t b, size_t e, int) { for (size_t s = b; s < e; s++) soften(part[s], kinds); });
+        quiet = float(total * 2e-5);
+        votes.assign(all, 0.f);
+        for (auto& p : part) for (size_t i = 0; i < all; i++) votes[i] += p[i];
+        level.assign(size_t(kH) * K, 0.f);
+        for (int h = 0; h < kH; h++) {
+            float* l = &level[size_t(h) * K], sum = 0;
+            for (size_t i = 0; i < size_t(kN * kR); i++) for (size_t k = 0; k < K; k++) { const float v = votes[(size_t(h) * size_t(kN * kR) + i) * K + k]; l[k] += v; sum += v; }
+            for (size_t k = 0; k < K; k++) l[k] /= std::max(sum, 1e-30f);
+        }
+        if (kinds < 2) return;
+        // Ask only the votes of the directions that are not next to the one that is checked, and count
+        // how often a kind is ruled out where it is (row = column) and where another one is.
+        std::vector<double> ruledOut(K * K, 0), asked(K, 0);
+        std::vector<float> share(K);
+        for (int s = 0; s < kSectors; s++) {
+            std::vector<float> rest(all, 0.f);
+            for (int o = 0; o < kSectors; o++) {
+                const int d = std::min((o - s + kSectors) % kSectors, (s - o + kSectors) % kSectors);
+                if (d > 1) for (size_t i = 0; i < all; i++) rest[i] += part[size_t(o)][i];
+            }
+            for (size_t i = 0; i < at.size(); i++)
+                if (kind[i] >= 0 && sector[i] == s && ask(rest, kinds, quiet, at[i], share.data())) {
+                    asked[size_t(kind[i])] += weight[i];
+                    for (size_t k = 0; k < K; k++) ruledOut[size_t(kind[i]) * K + k] += weight[i] * against(share.data(), kinds, int(k));
+                }
+        }
+        for (size_t k = 0; k < K; k++) {
+            if (asked[k] < 0.003 * total) continue;
+            double wrong = ruledOut[k * K + k] / asked[k], right = 0;
+            int others = 0;
+            for (size_t j = 0; j < K; j++) if (j != k && asked[j] >= 0.003 * total) { right += ruledOut[j * K + k] / asked[j]; others++; }
+            if (others) trust[k] = float(std::max(0.0, right / others - wrong));
+        }
+    }
+};
+
 } // namespace
 
 std::vector<float> vertexOcclusion(const Mesh& m, int rays, float maxDist) {
@@ -178,7 +301,8 @@ bool addMirroredViews(std::vector<ReferenceView>& views, const Mesh& m, Symmetry
     const size_t n = views.size();
     for (size_t k = 0; k < n; k++) {
         ReferenceView v = views[k];
-        for (int y = 0; y < v.image.h; y++) std::reverse(v.image.px.begin() + ptrdiff_t(y) * v.image.w, v.image.px.begin() + ptrdiff_t(y + 1) * v.image.w);
+        for (Image* im : {&v.image, &v.spread})
+            for (int y = 0; y < im->h; y++) std::reverse(im->px.begin() + ptrdiff_t(y) * im->w, im->px.begin() + ptrdiff_t(y + 1) * im->w);
         v.weight *= 0.05;
         v.mirrorOf = int(k);
         v.mirrorAzimuth = s.azimuth;
@@ -204,7 +328,7 @@ std::vector<V3> surfaceColors(const Model& from, const std::vector<V3>& at) {
                 if (!m.col.empty()) c = c * (m.col[q[0]] * w[0] + m.col[q[1]] * w[1] + m.col[q[2]] * w[2]);
                 if (textured) {
                     V2 t = m.uv[q[0]] * w[0] + m.uv[q[1]] * w[1] + m.uv[q[2]] * w[2];
-                    c = c * srgbToLinear(tex.sample((t.x - std::floor(t.x)) * float(tex.w), (t.y - std::floor(t.y)) * float(tex.h)).xyz());
+                    c = c * srgbToLinear(tex.texture(t).xyz());
                 }
             }
             o[i] = c;
@@ -315,6 +439,20 @@ void SurfaceColor::build(const Mesh& m, const std::vector<ReferenceView>& refs, 
         if (fits) fits->push_back(vw.fit);
         const Image& im = refs[k].image;
         vw.lin = im;
+        const Image& allow = refs[k].spread;
+        if (!allow.px.empty()) {
+            if (std::fabs(double(allow.w) * im.h / (double(allow.h) * im.w) - 1) > 0.02) throw std::runtime_error("a spread mask must have the shape of its picture");
+            vw.stay.assign(im.px.size(), 0);
+            size_t open = 0, all = 0;
+            for (int y = 0; y < im.h; y++)
+                for (int x = 0; x < im.w; x++) {
+                    const size_t i = size_t(y) * size_t(im.w) + size_t(x);
+                    const V4& q = allow.at(std::min(allow.w - 1, int((x + 0.5) * allow.w / im.w)), std::min(allow.h - 1, int((y + 0.5) * allow.h / im.h)));
+                    vw.stay[i] = q.w > 0.5f && luminance(q.xyz()) < 0.5f;
+                    if (im.px[i].w > 0.5f) { all++; open += !vw.stay[i]; }
+                }
+            if (double(open) < 0.01 * double(all)) throw std::runtime_error("the spread mask leaves nothing of the picture for the unseen parts");
+        }
         std::vector<uint8_t> known(im.px.size());
         // Border pixels are blended with whatever was behind the object: peel two layers.
         // A view of weight 0 has no usable pixel at all, so neither its colours nor its regions spread.
@@ -630,7 +768,7 @@ void SurfaceColor::build(const Mesh& m, const std::vector<ReferenceView>& refs, 
         regions_[size_t(l)].material = found;
     }
     // How each part and material borders on the outline and on other materials.
-    std::vector<double> pSil(static_cast<size_t>(nl), 0), pBor(static_cast<size_t>(nl), 0), mSil(static_cast<size_t>(materials_), 0), mBor(static_cast<size_t>(materials_), 0);
+    std::vector<double> pSil(static_cast<size_t>(nl), 0), pBor(static_cast<size_t>(nl), 0), pOwn(static_cast<size_t>(nl), 0), mSil(static_cast<size_t>(materials_), 0), mBor(static_cast<size_t>(materials_), 0);
     std::vector<std::vector<double>> pMat(static_cast<size_t>(nl), std::vector<double>(static_cast<size_t>(materials_), 0));
     for (auto& vw : views_) {
         const size_t W = size_t(vw.lin.w);
@@ -642,6 +780,7 @@ void SurfaceColor::build(const Mesh& m, const std::vector<ReferenceView>& refs, 
                 RegionId o = vw.lab[j];
                 if (o == kNoRegion) { pSil[l]++; mSil[size_t(ml)]++; }
                 else if (regions_[o].material != ml) { pBor[l]++; mBor[size_t(ml)]++; pMat[l][size_t(regions_[o].material)]++; }
+                else if (o != l) pOwn[l]++;
             }
         }
     }
@@ -653,8 +792,9 @@ void SurfaceColor::build(const Mesh& m, const std::vector<ReferenceView>& refs, 
         auto cost = [](double sil, double bor) { return std::clamp(0.45 / std::max(sil / std::max(1.0, sil + bor), 0.01), 1.0, 6.0); };
         r.spreadCost = std::max(cost(pSil[size_t(l)], pBor[size_t(l)]), cost(mSil[ml], mBor[ml]));
         if (cost(mSil[ml], mBor[ml]) <= 1.0) r.spreadCost = 1;
-        // A beard or a print is surrounded by one material and has no crease of its own.
-        double per = pSil[size_t(l)] + pBor[size_t(l)], top = *std::max_element(pMat[size_t(l)].begin(), pMat[size_t(l)].end());
+        // A beard or a print is surrounded by one material and has no crease of its own. The bright
+        // middle of a belly is not: most of its border is with darker parts of its own material.
+        double per = pSil[size_t(l)] + pBor[size_t(l)] + pOwn[size_t(l)], top = *std::max_element(pMat[size_t(l)].begin(), pMat[size_t(l)].end());
         marking[size_t(l)] = per > 0 && (top / per > 0.75 || (r.imageShare < 0.004 && pBor[size_t(l)] > 0));
         if (marking[size_t(l)]) r.spreadCost = 12;
     }
@@ -667,6 +807,8 @@ void SurfaceColor::build(const Mesh& m, const std::vector<ReferenceView>& refs, 
     std::vector<float> best(nv, 0);
     std::vector<RegionId> hint(nv, kNoRegion);      // same, also where the picture is less certain
     std::vector<uint8_t> inShade(nv, 0);
+    std::vector<uint8_t> stays(nv, 0);              // seen, but its colour must not reach the hidden side
+    std::vector<uint8_t> bestView(nv, 0);
     std::vector<int32_t> behind;             // materials expected on the hidden side
     std::vector<std::vector<RegionId>> pixelLabel(views_.size());
     for (size_t k = 0; k < views_.size(); k++) {
@@ -764,8 +906,11 @@ void SurfaceColor::build(const Mesh& m, const std::vector<ReferenceView>& refs, 
                 if (vw.lab[i] == kNoRegion) { x++; continue; }
                 int e2 = x;
                 while (e2 + 1 < W && vw.lab[i + size_t(e2 + 1 - x)] != kNoRegion) e2++;
-                RegionId a = vw.lab[i + size_t(std::min(inset, (e2 - x) / 2))], b = vw.lab[i + size_t(e2 - x - std::min(inset, (e2 - x) / 2))];
-                for (int q = x; q <= e2; q++) ends[i + size_t(q - x)] = mat(a) | mat(b) << 16;
+                size_t a = i + size_t(std::min(inset, (e2 - x) / 2)), b = i + size_t(e2 - x - std::min(inset, (e2 - x) / 2));
+                while (a < b && vw.stays(a)) a++;
+                while (b > a && vw.stays(b)) b--;
+                if (!vw.stays(a))
+                    for (int q = x; q <= e2; q++) ends[i + size_t(q - x)] = mat(vw.lab[a]) | mat(vw.lab[b]) << 16;
                 x = e2 + 1;
             }
         if (behind.empty()) behind.assign(nv, -1);
@@ -798,11 +943,13 @@ void SurfaceColor::build(const Mesh& m, const std::vector<ReferenceView>& refs, 
                 size_t pi = size_t(py) * size_t(W) + size_t(px);
                 if (vw.lab[pi] == kNoRegion) w *= 0.15f; // outside the mask: extended colour only
                 vw.weight[i] = vw.share > 0 ? w * trust[pi] : 0.f;
-                pixelLabel[k][i] = vw.lab[pi];
+                pixelLabel[k][i] = vw.stays(pi) ? kNoRegion : vw.lab[pi]; // what must not spread only shows
                 if (vw.shade[pi] == 2) vw.weight[i] = 0;
                 if (w > best[i] && vw.lab[pi] != kNoRegion) {
                     best[i] = w;
+                    bestView[i] = uint8_t(std::min<size_t>(k, 255));
                     hint[i] = vw.lab[pi];
+                    stays[i] = vw.stays(pi);
                     inShade[i] = vw.shade[pi];
                     seed[i] = nearBorder[pi] == 1 || w < 0.35f || vw.shade[pi] == 2 ? kNoRegion : vw.lab[pi];
                 }
@@ -868,45 +1015,155 @@ void SurfaceColor::build(const Mesh& m, const std::vector<ReferenceView>& refs, 
         for (const V3& q : rawLook) other = std::min(other, materialDistance(raw[i], q));
         return std::clamp((own - other) / 8, 0.f, 1.f);
     };
-    label_.assign(nv, kNoRegion);
+    // The outline is next to the hidden side: what faces the viewer (a face, a label) counts less there.
+    std::vector<V3> eyes;
+    for (const View& vw : views_) eyes.push_back(V3(vw.fit.cam.eye()));
+    auto sideways = [&](size_t i) {
+        const V3 v = eyes[bestView[i]] - m.pos[i];
+        const float front = std::max((v.x * sn[i].x + v.z * sn[i].z) / std::max(std::sqrt(v.x * v.x + v.z * v.z), 1e-20f), 0.f);
+        return 1 - 0.85f * front * front;
+    };
+    // What the seen side says about the hidden one.
+    Profile profile;
+    std::vector<int> kindOf(size_t(std::max(1, materials_)), -1);
+    std::vector<uint8_t> unlike; // per vertex and kind, 0..255: how clearly the profile names another material
     {
-        struct Q { float d; uint32_t v; RegionId l; bool operator<(const Q& o) const { return d > o.d; } };
-        std::priority_queue<Q> pq;
-        std::vector<float> dist(nv, 1e30f);
-        for (size_t i = 0; i < nv; i++)
-            if (seed[i] != kNoRegion) { dist[i] = 0; pq.push({0, uint32_t(i), seed[i]}); }
-        while (!pq.empty()) {
-            Q q = pq.top();
-            pq.pop();
-            if (label_[q.v] != kNoRegion) continue;
-            label_[q.v] = q.l;
-            float unseenCost = float(regions_[q.l].spreadCost);
-            for (uint32_t a = adj.start[q.v]; a < adj.start[q.v + 1]; a++) {
-                uint32_t o = adj.nbr[a];
-                if (label_[o] != kNoRegion) continue;
-                V3 e = m.pos[o] - m.pos[q.v];
-                float len = length(e);
-                V3 dn = sn[o] - sn[q.v];
-                float bend = dot(dn, e) / std::max(len * len, 1e-30f) * side; // curvature, negative in valleys
-                float valley = std::max(0.f, -bend - 4.f), ridge = std::max(0.f, bend - 40.f);
-                // Where a reference sees the surface only creases matter, elsewhere the material counts too.
-                float spread = 1.f;
-                if (best[o] <= 0.05f) {
-                    spread = unseenCost;
-                    if (unseenCost > 1.2f && !behind.empty() && behind[o] >= 0 && (behind[o] & 0xffff) != mat(q.l) && (behind[o] >> 16) != mat(q.l)) spread *= 3;
-                }
-                float disagree = hint[o] != kNoRegion && differ(hint[o], q.l) ? 5.f : 1.f;
-                if (!raw.empty() && best[o] <= 0.05f) disagree *= 1 + 12 * float(rawTrust_) * rawAgainst(o, mat(q.l));
-                float c = len * spread * disagree * (1 + 3.f * valley + 0.05f * ridge);
-                if (q.d + c < dist[o]) { dist[o] = q.d + c; pq.push({dist[o], o, q.l}); }
+        std::vector<double> share(kindOf.size(), 0);
+        for (int l = 0; l < nl; l++) if (!marking[size_t(l)]) share[size_t(mat(RegionId(l)))] += regions_[size_t(l)].imageShare;
+        std::vector<int> order;
+        for (int k = 0; k < materials_; k++) if (share[size_t(k)] > 0.005) order.push_back(k);
+        std::sort(order.begin(), order.end(), [&](int a, int b) { return share[size_t(a)] > share[size_t(b)]; });
+        if (order.size() > 16) order.resize(16);
+        for (size_t k = 0; k < order.size(); k++) kindOf[size_t(order[k])] = int(k);
+        const size_t K = order.size() + 1; // the last one: see Profile::against
+        if (order.size() > 1 && raw.empty()) { // raw colours that can be trusted know more: they show the hidden side
+            const V3 mid = bounds.center(), half = vmax(bounds.size() * 0.5f, V3{1e-6f, 1e-6f, 1e-6f} * side);
+            std::vector<Profile::Place> at(nv);
+            std::vector<int> kind(nv, -1);
+            std::vector<uint8_t> sector(nv, 0);
+            std::vector<float> weight(nv, 0);
+            for (size_t t = 0; t < m.idx.size(); t += 3) {
+                const V3 a = m.pos[m.idx[t]];
+                const float w = length(cross(m.pos[m.idx[t + 1]] - a, m.pos[m.idx[t + 2]] - a));
+                for (size_t c = 0; c < 3; c++) weight[m.idx[t + c]] += w;
             }
+            parallelFor(nv, 16384, [&](size_t b, size_t e, int) {
+                for (size_t i = b; i < e; i++) {
+                    const V3 p = m.pos[i] - mid;
+                    const float x = p.x / half.x, z = p.z / half.z;
+                    at[i] = {(m.pos[i].y - bounds.lo.y) / (2 * half.y), 0.5f + 0.5f * sn[i].y, std::sqrt(x * x + z * z) / 1.2f};
+                    sector[i] = uint8_t(std::min(Profile::kSectors - 1, int((std::atan2(z, x) / float(2 * kPi) + 0.5f) * Profile::kSectors)));
+                    if (seed[i] == kNoRegion || inShade[i] || marking[seed[i]]) continue;
+                    kind[i] = stays[i] ? int(K) - 1 : kindOf[size_t(mat(seed[i]))];
+                    weight[i] *= sideways(i);
+                }
+            });
+            profile.learn(at, kind, sector, weight, int(K));
+            if (*std::max_element(profile.trust.begin(), profile.trust.end()) > 0.4f) {
+                unlike.assign(nv * K, 0);
+                parallelFor(nv, 8192, [&](size_t b, size_t e, int) {
+                    std::vector<float> p(K);
+                    for (size_t i = b; i < e; i++) {
+                        if (best[i] > 0.05f || !Profile::ask(profile.votes, profile.kinds, profile.quiet, at[i], p.data())) continue;
+                        for (size_t k = 0; k < K; k++) {
+                            // A material that shows at the same height anywhere else may well go on here.
+                            const float here = profile.level[size_t(std::clamp(int(at[i].h * Profile::kH), 0, Profile::kH - 1)) * K + k];
+                            unlike[i * K + k] = uint8_t(255 * Profile::against(p.data(), profile.kinds, int(k)) * smoothstep(0.35f, 0.65f, profile.trust[k]) * std::clamp((0.1f - here) / 0.04f, 0.f, 1.f));
+                        }
+                    }
+                });
+            }
+        }
+    }
+    auto unlikeAt = [&](size_t i, RegionId l) {
+        const int k = kindOf[size_t(mat(l))];
+        return k < 0 ? 0.f : float(unlike[i * size_t(profile.kinds) + size_t(k)]) / 255;
+    };
+    {
+        struct Q { float d; uint32_t v; RegionId l; bool held; bool operator<(const Q& o) const { return d > o.d; } };
+        std::vector<uint8_t> heed; // where the profile has a say
+        std::vector<uint8_t> held; // label of a part that must not leave the seen side
+        auto spreadSeeds = [&] {
+            label_.assign(nv, kNoRegion);
+            std::priority_queue<Q> pq;
+            std::vector<float> dist(nv, 1e30f);
+            held.assign(nv, 0);
+            for (size_t i = 0; i < nv; i++)
+                if (seed[i] != kNoRegion) { dist[i] = 0; pq.push({0, uint32_t(i), seed[i], stays[i] != 0}); }
+            while (!pq.empty()) {
+                Q q = pq.top();
+                pq.pop();
+                if (label_[q.v] != kNoRegion) continue;
+                label_[q.v] = q.l;
+                held[q.v] = q.held;
+                float unseenCost = float(regions_[q.l].spreadCost);
+                for (uint32_t a = adj.start[q.v]; a < adj.start[q.v + 1]; a++) {
+                    uint32_t o = adj.nbr[a];
+                    if (label_[o] != kNoRegion || (q.held && best[o] <= 0.05f)) continue;
+                    V3 e = m.pos[o] - m.pos[q.v];
+                    float len = length(e);
+                    V3 dn = sn[o] - sn[q.v];
+                    float bend = dot(dn, e) / std::max(len * len, 1e-30f) * side; // curvature, negative in valleys
+                    float valley = std::max(0.f, -bend - 4.f), ridge = std::max(0.f, bend - 40.f);
+                    // Where a reference sees the surface only creases matter, elsewhere the material counts too.
+                    float spread = 1.f;
+                    if (best[o] <= 0.05f) {
+                        spread = unseenCost;
+                        if (unseenCost > 1.2f && !behind.empty() && behind[o] >= 0 && (behind[o] & 0xffff) != mat(q.l) && (behind[o] >> 16) != mat(q.l)) spread *= 3;
+                    }
+                    float disagree = hint[o] != kNoRegion && differ(hint[o], q.l) ? 5.f : 1.f;
+                    if (!raw.empty() && best[o] <= 0.05f) disagree *= 1 + 12 * float(rawTrust_) * rawAgainst(o, mat(q.l));
+                    if (!heed.empty() && heed[o]) disagree *= 1 + 40 * unlikeAt(o, q.l);
+                    float c = len * spread * disagree * (1 + 3.f * valley + 0.05f * ridge);
+                    if (q.d + c < dist[o]) { dist[o] = q.d + c; pq.push({dist[o], o, q.l, q.held}); }
+                }
+            }
+        };
+        spreadSeeds();
+        if (!unlike.empty()) {
+            // The profile may overrule the paths in wide areas only. A narrow band is more likely a
+            // part with a story of its own, like the legs of a chair at the height of its seat.
+            heed.assign(nv, 0);
+            std::vector<float> depth(nv, 1e30f); // distance to where the two agree
+            std::priority_queue<Q> pq;
+            for (size_t i = 0; i < nv; i++)
+                if (label_[i] == kNoRegion || unlikeAt(i, label_[i]) < 0.5f) { depth[i] = 0; pq.push({0, uint32_t(i), 0, false}); }
+            while (!pq.empty()) {
+                Q q = pq.top();
+                pq.pop();
+                if (q.d > depth[q.v]) continue;
+                for (uint32_t a = adj.start[q.v]; a < adj.start[q.v + 1]; a++) {
+                    const uint32_t o = adj.nbr[a];
+                    const float d = q.d + length(m.pos[o] - m.pos[q.v]);
+                    if (d < depth[o]) { depth[o] = d; pq.push({d, o, 0, false}); }
+                }
+            }
+            std::vector<uint32_t> patch;
+            std::vector<uint8_t> done(nv, 0);
+            bool any = false;
+            for (size_t i = 0; i < nv; i++) {
+                if (done[i] || depth[i] <= 0) continue;
+                patch.assign(1, uint32_t(i));
+                done[i] = 1;
+                float deep = 0;
+                for (size_t q = 0; q < patch.size(); q++) {
+                    deep = std::max(deep, depth[patch[q]]);
+                    for (uint32_t a = adj.start[patch[q]]; a < adj.start[patch[q] + 1]; a++)
+                        if (const uint32_t o = adj.nbr[a]; !done[o] && depth[o] > 0) { done[o] = 1; patch.push_back(o); }
+                }
+                if (deep < 0.04f * side) continue;
+                any = true;
+                for (uint32_t v : patch) heed[v] = 1;
+            }
+            if (any) spreadSeeds();
         }
         // Solids that no path reaches continue the nearest labelled surface.
         if (std::find(label_.begin(), label_.end(), RegionId(kNoRegion)) != label_.end()) {
             Mesh known;
             known.pos = m.pos;
+            auto usable = [&](uint32_t v) { return label_[v] != kNoRegion && !held[v]; };
             for (size_t t = 0; t < m.idx.size(); t += 3)
-                if (label_[m.idx[t]] != kNoRegion && label_[m.idx[t + 1]] != kNoRegion && label_[m.idx[t + 2]] != kNoRegion) known.idx.insert(known.idx.end(), {m.idx[t], m.idx[t + 1], m.idx[t + 2]});
+                if (usable(m.idx[t]) && usable(m.idx[t + 1]) && usable(m.idx[t + 2])) known.idx.insert(known.idx.end(), {m.idx[t], m.idx[t + 1], m.idx[t + 2]});
             Bvh near(known);
             std::vector<RegionId> o = label_;
             parallelFor(nv, 4096, [&](size_t b, size_t e, int) {
@@ -1067,7 +1324,7 @@ void SurfaceColor::build(const Mesh& m, const std::vector<ReferenceView>& refs, 
             for (int y = 1; y < h; y++)
                 for (int x = 1; x < w; x++) {
                     size_t i = size_t(y) * size_t(w) + size_t(x);
-                    if (vw.lab[i] != kNoRegion && !vw.shade[i] && mat(vw.lab[i]) == l) dp[i] = 1 + std::min({dp[i - 1], dp[i - size_t(w)], dp[i - size_t(w) - 1]});
+                    if (vw.lab[i] != kNoRegion && !vw.shade[i] && !vw.stays(i) && mat(vw.lab[i]) == l) dp[i] = 1 + std::min({dp[i - 1], dp[i - size_t(w)], dp[i - size_t(w) - 1]});
                 }
             int top = *std::max_element(dp.begin(), dp.end());
             if (std::min(top, h / 14) < h / 60) continue;
@@ -1125,8 +1382,19 @@ void SurfaceColor::build(const Mesh& m, const std::vector<ReferenceView>& refs, 
 
     // ---- albedo of unseen vertices: screened diffusion inside each region
     {
-        std::vector<std::vector<V3>> pool(static_cast<size_t>(materials_));
-        std::vector<std::vector<V3>> partPool(static_cast<size_t>(nl));
+        std::vector<std::vector<V4>> pool(static_cast<size_t>(materials_)); // colours and their weights
+        std::vector<std::vector<V4>> partPool(static_cast<size_t>(nl));
+        auto median = [](std::vector<V4>& p) {
+            V3 c;
+            double all = 0;
+            for (const V4& q : p) all += q.w;
+            for (int a = 0; a < 3; a++) {
+                std::sort(p.begin(), p.end(), [a](const V4& x, const V4& y) { return x.xyz()[a] < y.xyz()[a]; });
+                double sum = 0;
+                for (const V4& q : p) if ((sum += q.w) >= all / 2) { c[a] = q.xyz()[a]; break; }
+            }
+            return c;
+        };
         std::vector<V3> tgt(nv, {0, 0, 0});
         std::vector<float> conf(nv, 0), sum(nv, 0); // visibility, and the same with the user's weights
         for (size_t k = 0; k < views_.size(); k++) {
@@ -1148,8 +1416,9 @@ void SurfaceColor::build(const Mesh& m, const std::vector<ReferenceView>& refs, 
             if (sum[i] > 0) tgt[i] = tgt[i] / sum[i];
             { float w = 0; for (auto& vw : views_) w += vw.weight[i]; seen += w > 0.3f; }
             if (conf[i] > 0.5f && i % 5 == 0) {
-                pool[size_t(mat(label_[i]))].push_back(tgt[i]);
-                partPool[label_[i]].push_back(tgt[i]);
+                const V4 sample(tgt[i], views_.empty() ? 1.f : sideways(i));
+                pool[size_t(mat(label_[i]))].push_back(sample);
+                partPool[label_[i]].push_back(sample);
             }
             regions_[label_[i]].surfaceShare += 1.0 / double(nv);
         }
@@ -1157,13 +1426,7 @@ void SurfaceColor::build(const Mesh& m, const std::vector<ReferenceView>& refs, 
         for (int l = 0; l < materials_; l++) {
             auto& p = pool[size_t(l)];
             V3 c{0.5f, 0.5f, 0.5f};
-            if (p.size() > 20)
-                for (int a = 0; a < 3; a++) {
-                    std::vector<float> v;
-                    for (V3 q : p) v.push_back(q[a]);
-                    std::nth_element(v.begin(), v.begin() + ptrdiff_t(v.size() / 2), v.end());
-                    c[a] = v[v.size() / 2];
-                }
+            if (p.size() > 20) c = median(p);
             else {
                 // Hardly seen region: average of its pixels.
                 V3 s{0, 0, 0};
@@ -1177,37 +1440,155 @@ void SurfaceColor::build(const Mesh& m, const std::vector<ReferenceView>& refs, 
         for (int l = 0; l < nl; l++) {
             auto& p = partPool[size_t(l)];
             V3 c = regions_[size_t(l)].color;
-            if (p.size() > 400) {
-                V3 q;
-                for (int a = 0; a < 3; a++) {
-                    std::vector<float> v;
-                    for (V3 x : p) v.push_back(x[a]);
-                    std::nth_element(v.begin(), v.begin() + ptrdiff_t(v.size() / 2), v.end());
-                    q[a] = v[v.size() / 2];
-                }
-                c = lerp(c, q, 0.7f);
-            }
+            if (p.size() > 400) c = lerp(c, median(p), 0.7f);
             pullTo[size_t(l)] = c;
         }
+        // How far a colour reaches must not depend on how fine the mesh is: solve on small cells of the
+        // surface first (one per material), then smooth the cells away on the vertices.
+        const float cell = side / 80, reach = 0.045f * side;
+        double edgeSum = 0;
+        for (size_t i = 0; i < nv; i += 7) for (uint32_t a = adj.start[i]; a < adj.start[i + 1]; a++) edgeSum += length(m.pos[adj.nbr[a]] - m.pos[i]) / double(adj.start[i + 1] - adj.start[i]);
+        const float step = std::max(float(edgeSum / double((nv + 6) / 7)), 1e-12f * side);
+        std::vector<uint32_t> cellOf(nv);
+        size_t cells = 0;
+        {
+            std::vector<std::pair<uint64_t, uint32_t>> key(nv);
+            for (size_t i = 0; i < nv; i++) {
+                const V3 q = (m.pos[i] - bounds.lo) / cell;
+                key[i] = {uint64_t(std::max(q.x, 0.f)) << 48 | uint64_t(std::max(q.y, 0.f)) << 32 | uint64_t(std::max(q.z, 0.f)) << 16 | uint64_t(mat(label_[i])), uint32_t(i)};
+            }
+            std::sort(key.begin(), key.end());
+            for (size_t i = 0; i < nv; i++) {
+                if (i && key[i].first != key[i - 1].first) cells++;
+                cellOf[key[i].second] = uint32_t(cells);
+            }
+            cells += nv > 0;
+        }
+        std::vector<V3> rhs(cells, V3{0, 0, 0});
+        std::vector<float> own(cells, 0);
+        std::vector<std::pair<uint64_t, float>> links;
+        const float area = 0.87f * step * step, flow = 0.25f * step / cell; // every edge is met from both ends
+        for (size_t i = 0; i < nv; i++) {
+            const size_t c = cellOf[i];
+            const float data = 20 * conf[i], pull = area / (reach * reach);
+            rhs[c] += tgt[i] * data + pullTo[label_[i]] * pull;
+            own[c] += data + pull;
+            for (uint32_t a = adj.start[i]; a < adj.start[i + 1]; a++) {
+                const uint32_t q = adj.nbr[a];
+                if (cellOf[q] != c && mat(label_[q]) == mat(label_[i])) { links.push_back({uint64_t(c) << 32 | cellOf[q], flow}); links.push_back({uint64_t(cellOf[q]) << 32 | c, flow}); }
+            }
+        }
+        std::sort(links.begin(), links.end(), [](auto& a, auto& b) { return a.first < b.first; });
+        size_t kept = 0;
+        for (size_t i = 0; i < links.size(); i++) {
+            if (kept && links[kept - 1].first == links[i].first) links[kept - 1].second += links[i].second;
+            else links[kept++] = links[i];
+        }
+        links.resize(kept);
+        std::vector<size_t> first(cells + 1, 0);
+        for (auto& l : links) first[size_t(l.first >> 32) + 1]++;
+        for (size_t c = 0; c < cells; c++) first[c + 1] += first[c];
+        std::vector<V3> tone(cells), next(cells);
+        for (size_t c = 0; c < cells; c++) tone[c] = rhs[c] / std::max(own[c], 1e-30f);
+        for (int it = 0; it < 600; it++) {
+            parallelFor(cells, 4096, [&](size_t b, size_t e, int) {
+                for (size_t c = b; c < e; c++) {
+                    V3 sum = rhs[c];
+                    float w = own[c];
+                    for (size_t l = first[c]; l < first[c + 1]; l++) { sum += tone[size_t(links[l].first & 0xffffffffu)] * links[l].second; w += links[l].second; }
+                    next[c] = sum / std::max(w, 1e-30f);
+                }
+            });
+            tone.swap(next);
+        }
         fill_.resize(nv);
-        for (size_t i = 0; i < nv; i++) fill_[i] = conf[i] > 0.3f ? tgt[i] : pullTo[label_[i]];
+        for (size_t i = 0; i < nv; i++) fill_[i] = conf[i] > 0.3f ? tgt[i] : tone[cellOf[i]];
         std::vector<V3> o(nv);
-        for (int it = 0; it < 220; it++) {
+        const int rounds = int(std::clamp(1.5f * cell * cell / (step * step), 20.f, 220.f));
+        for (int it = 0; it < rounds; it++) {
             parallelFor(nv, 16384, [&](size_t b, size_t e, int) {
                 for (size_t i = b; i < e; i++) {
-                    V3 s{0, 0, 0};
-                    float c = 0;
+                    V3 s = tgt[i] * (conf[i] * 20);
+                    float c = conf[i] * 20;
                     for (uint32_t a = adj.start[i]; a < adj.start[i + 1]; a++) {
                         uint32_t q = adj.nbr[a];
                         if (mat(label_[q]) == mat(label_[i])) { s += fill_[q]; c += 1; }
                     }
-                    const float pull = 0.004f; // towards the region colour, sets the fade length
-                    float data = conf[i] * 20;
-                    V3 v = s + pullTo[label_[i]] * (pull * std::max(c, 1.f)) + tgt[i] * data;
-                    o[i] = v / (c + pull * std::max(c, 1.f) + data);
+                    o[i] = c > 0 ? s / c : fill_[i];
                 }
             });
             fill_.swap(o);
+        }
+        // Bone, patina and rind are not of one colour but clouded, wider than a detail tile shows. Measure
+        // how much the hue of the seen surface wanders at two sizes, and how lightness goes along with
+        // it, and let the hidden side do the same. Changes of lightness alone are folds and shadows.
+        {
+            struct Tone { V3 v; float w; }; // log ratios red : green, blue : green and lightness
+            std::vector<Tone> base(cells, Tone{{0, 0, 0}, 0});
+            for (size_t i = 0; i < nv; i++) {
+                if (conf[i] < 0.5f) continue;
+                const V3 c = vmax(tgt[i], V3{0.002f, 0.002f, 0.002f});
+                Tone& t = base[cellOf[i]];
+                t.v += V3{std::log(c.x / c.y), std::log(c.z / c.y), std::log(luminance(c))};
+                t.w++;
+            }
+            for (Tone& t : base) if (t.w > 0) { t.v = t.v / t.w; t.w = 1; }
+            auto blurred = [&](std::vector<Tone> a, int rounds) {
+                std::vector<Tone> b(a.size());
+                for (int it = 0; it < rounds; it++) {
+                    parallelFor(cells, 4096, [&](size_t from, size_t to, int) {
+                        for (size_t c = from; c < to; c++) {
+                            b[c] = a[c];
+                            if (base[c].w <= 0) continue;
+                            V3 sum = a[c].v;
+                            float w = 1;
+                            for (size_t l = first[c]; l < first[c + 1]; l++) {
+                                const size_t q = size_t(links[l].first & 0xffffffffu);
+                                if (base[q].w > 0) { sum += a[q].v; w++; }
+                            }
+                            b[c].v = sum / w;
+                        }
+                    });
+                    a.swap(b);
+                }
+                return a;
+            };
+            const std::vector<Tone> fine = blurred(base, 3), wide = blurred(fine, 14);
+            std::vector<int> kind(cells, 0);
+            for (size_t i = 0; i < nv; i++) kind[cellOf[i]] = mat(label_[i]);
+            const float grid[2] = {0.03f * side, 0.07f * side};
+            std::vector<std::array<V3, 2>> swing(static_cast<size_t>(materials_)); // log change of the colour per unit of noise
+            for (int k = 0; k < materials_; k++)
+                for (size_t band = 0; band < 2; band++) {
+                    std::vector<V3> d;
+                    for (size_t c = 0; c < cells; c++) if (kind[c] == k && base[c].w > 0) d.push_back(band ? fine[c].v - wide[c].v : base[c].v - fine[c].v);
+                    if (d.size() < 150) continue;
+                    // Main direction of the hue, twice the angle formula for 2 x 2.
+                    double xx = 0, xy = 0, yy = 0;
+                    for (V3 q : d) { xx += q.x * q.x; xy += q.x * q.y; yy += q.y * q.y; }
+                    const double turn = 0.5 * std::atan2(2 * xy, xx - yy);
+                    const float ax = float(std::cos(turn)), ay = float(std::sin(turn));
+                    std::vector<float> size;
+                    for (V3 q : d) size.push_back(std::fabs(q.x * ax + q.y * ay));
+                    std::nth_element(size.begin(), size.begin() + ptrdiff_t(size.size() / 2), size.end());
+                    const float sigma = 1.4826f * size[size.size() / 2]; // eyes and letters do not count
+                    double al = 0, aa = 1e-12;
+                    for (V3 q : d) { const float a = q.x * ax + q.y * ay; if (std::fabs(a) < 3 * sigma) { al += a * q.z; aa += a * a; } }
+                    const float along = clampf(float(al / aa), -2.5f, 2.5f);
+                    // Back to log red, green and blue with the wanted change of lightness.
+                    const V3 hue{ax, 0, ay};
+                    const float light = 0.2126f * hue.x + 0.0722f * hue.z;
+                    swing[size_t(k)][band] = (hue + V3{1, 1, 1} * (along - light)) * std::min(sigma, 0.12f);
+                }
+            parallelFor(nv, 8192, [&](size_t b, size_t e, int) {
+                for (size_t i = b; i < e; i++) {
+                    const float hidden = float(opt.detail) * (1 - smoothstep(0.f, 0.4f, conf[i]));
+                    if (hidden <= 0) continue;
+                    V3 g{0, 0, 0};
+                    for (size_t band = 0; band < 2; band++) g += swing[size_t(mat(label_[i]))][band] * (hidden * clampf(cloud((m.pos[i] - bounds.lo) / grid[band], uint32_t(31 + band)), -2.f, 2.f));
+                    fill_[i] = fill_[i] * V3{std::exp(g.x), std::exp(g.y), std::exp(g.z)};
+                }
+            });
         }
         // Borders between materials follow mesh edges; a two ring blend hides the teeth.
         std::vector<uint8_t> edge(nv, 0);
