@@ -7,11 +7,14 @@ Models of the TRELLIS family produce very good shapes, but the raw meshes have p
 - **Repair**: one closed, manifold surface. Fingers and folds stay on the original surface.
 - **Camera fit**: finds the perspective camera of the reference picture.
 - **Colour**: projects one or more pictures, uses them for both halves of a symmetric object, completes the rest material by material.
+- **Hard surfaces** (optional): wavy faces of technical objects go back onto planes, cylinders, cones and balls, with sharp edges.
 - **Bake**: fewer triangles, UVs, base colour, normal map, occlusion/roughness/metallic.
 - **Scene**: a small renderer with soft shadow and ambient occlusion, PNG frames and MP4.
 - **Rasteriser**: usable on its own (`mk/raster.hpp`): triangle, barycentrics and depth per pixel. Not differentiable.
 
-No GPU, no Python and no external libraries are needed to build or run the tool.
+Files that are good already have their own way: `tools/step2glb.py` turns STEP files into GLB, and `glbmend parts` makes an assembly light without losing its part names. See [From CAD files](#from-cad-files).
+
+No GPU, no Python and no external libraries are needed to build or run the tool. Only the STEP converter needs Python.
 
 ![Chair, horse, man, lantern and boot: picture, raw model, result](docs/images/gallery-1.jpg)
 ![Toy train, basket, sitting figure, ewer and plant: picture, raw model, result](docs/images/gallery-2.jpg)
@@ -30,7 +33,7 @@ Only those three objects come from glbmend. The bones, the soil, the wax candle,
 
 ## Build
 
-C++20 compiler and CMake 3.20 or newer. Tested with Visual Studio 2022 on Windows and GCC 14 on Debian 13; macOS has not been tried.
+C++20 compiler and CMake 3.20 or newer. Built and tested on Linux, Windows and macOS with every push.
 
 ```
 cmake -S . -B build -DCMAKE_BUILD_TYPE=Release
@@ -44,7 +47,7 @@ ctest --test-dir build
 glbmend finish raw.glb out/name --ref front.png --mirror --lod 150000,2048 --lod 20000,1024
 ```
 
-`--ref file[,azimuth[,elevation[,weight]]]` may be repeated for side and back views. Without an azimuth the tool searches for the side of the model that the picture shows, without an elevation also for the height it was taken from (up to 75 degrees above, `auto` skips a value); when a picture fits badly it says so, and when a second direction fits almost as well it names that one. The picture needs an alpha channel that masks the object; a photo with its background is refused. A weight sets the share of a view where several views see the same spot; 0 only finds its camera and ignores its colours. A given azimuth is approximate: 270 is the glTF front (+Z), 0 the +X side, 90 the back. Give it for objects that look alike from the front and the back. If the colours still land in the wrong place, give the elevation as well and narrow the search, for example `--ref jug.png,270,15 --elevation-tolerance 2`.
+`--ref file[,azimuth[,elevation[,weight]]]` may be repeated for side and back views. Without an azimuth the tool searches for the side of the model that the picture shows, without an elevation also for the height it was taken from (up to 75 degrees above, `auto` skips a value); when a picture fits badly it says so, and when a second direction fits almost as well it names that one. The picture needs an alpha channel that masks the object; a photo with its background is refused, and `glbmend cutout` can remove a plain one. A weight sets the share of a view where several views see the same spot; 0 only finds its camera and ignores its colours. A given azimuth is approximate: 270 is the glTF front (+Z), 0 the +X side, 90 the back. Give it for objects that look alike from the front and the back. If the colours still land in the wrong place, give the elevation as well and narrow the search, for example `--ref jug.png,270,15 --elevation-tolerance 2`.
 
 ![Half a melon: the picture, the result without an angle with seeds painted on the rind, and the correct result with the elevation given](docs/images/angle.jpg)
 
@@ -57,18 +60,41 @@ This melon shows why the height matters. Its outline is almost the same from abo
 | `align model.glb ref.png` | only the camera; `--overlay file.png` shows the fit |
 | `color clean.glb out.glb` | vertex colours, for inspection |
 | `scene model.glb folder` | turntable; `--add other.glb,x,z,height,yaw` |
+| `cutout photo.jpg picture.png` | removes a plain background and its soft shadow from a product photo; `--no-holes` keeps what shows through openings |
+| `parts in.glb out.glb` | makes an assembly lighter and keeps parts, names, materials and animations, see [From CAD files](#from-cad-files) |
 | `panel model.glb out.png` | contact sheet of several views |
 | `info file.glb` | topology report |
+| `compare-geometry a.glb b.glb` | tells whether two files hold exactly the same triangles |
+| `fidelity in.glb` | names what the pipeline would lose from a file: several materials, animations, skeletons and so on; `--fidelity-guard` on `repair`, `color` and `finish` stops with exit code 3 in that case |
+| `raw-topology in.glb` | topology of every part as it is in the file, without welding |
 
 Useful options of `finish`: `--mirror` uses the picture for the other half of a symmetric object as well (it is ignored when the shape or the fit says no; leave it out when there is lettering), `--hole 0` for objects that are meant to have holes, `--delight 0..1`, `--detail 0..1`, `--roughness`, `--metallic`, `--material r,g,b,roughness,metallic` (repeatable; each entry applies to the one material with the closest colour), `--threads n`.
 
 - `--height 1.52` gives the finished model that height in metres, `--face-front` turns the side that the first picture shows to the front (+Z). Either one also puts the middle of the base at the origin.
 - When a colour spreads to a hidden part where it does not belong, paint it dark in a copy of the picture and pass that as `--spread-mask mask.png`. The dark places keep their colour where the picture shows them and are not used for anything unseen; white or transparent places work as usual. The first mask belongs to the first `--ref` and so on, `none` leaves one out.
 - To try several cameras or materials without repeating the repair, keep its result: `glbmend repair raw.glb clean.glb`, then `glbmend align clean.glb front.png --overlay check.png` as often as needed, then `glbmend finish raw.glb out/name --clean clean.glb --ref front.png,auto,35`.
+- `--hard-surface 0.3` is for machine parts, housings and other technical objects: flat, round and conical faces are found and the surface moves onto them, by up to 0.3 % of the longest side, and edges get sharp shading. Leave it out for anything hand made, woven or organic. `--hard-edges 40` alone only changes the shading.
+- Two to four pictures beat one. In a test with a known coloured object, 6.2 % of the visible surface had a wrong hue with one picture, 3.3 % with `--mirror`, 2.8 % with two pictures and 1.9 % with four.
 - For scripts: the exit code is 0 when everything was written and 1 after an error. With `--strict` it is 3 when all files were written but something looks wrong: a picture that does not match, or a surface that is not closed. `prefix-report.json` lists the same `warnings` and `notes`; a value that was not measured is `null`.
 - An output never replaces one of the inputs, and an older output stays as it was until the new file is complete.
 
 From C or other languages use `mk/capi.h`. `python/` holds a small ctypes package that takes and returns NumPy arrays; see `python/examples/finish_arrays.py`. The arrays of a finished model may be edited before `save`.
+
+## From CAD files
+
+If the product exists as a STEP file, no picture and no image-to-3D model is needed: the shape is exact.
+
+```
+pip install cadquery-ocp
+python tools/step2glb.py product.step product.glb
+glbmend parts product.glb product-web.glb --max-error 0.05 --look "screw*=steel" --look "housing*=powder-coat,#c8102e"
+```
+
+`step2glb.py` reads single parts and assemblies with their names and colours, writes exact normals, and measures how far its triangles are from the real surface; where the tolerance (`--tolerance`, in millimetres) was missed it makes finer triangles. `--strict` makes that and every other warning an exit code for scripts.
+
+`parts` joins what has the same material, removes triangles as long as the measured deviation stays under `--max-error` percent of the longest side, and keeps names, the tree, animations and extra data. `--look "name*=look[,#rrggbb]"` gives parts a material: chrome, steel, cast-iron, aluminium, brass, bronze, copper, rubber, paint, powder-coat or plastic. `--drop-hidden` removes parts that cannot be seen from outside.
+
+Tried with 42 STEP files from different programs: all were converted. Two stayed slightly above the tolerance that was asked for, and the tool said so.
 
 ## The ten examples
 
@@ -117,6 +143,8 @@ Same recipe with `--mirror` and one level, `--lod 150000,2048`. The pictures are
 - A file with several materials becomes one mesh, and skeletons, animations and morph targets are not kept. The tool names what it leaves out.
 - Openings narrower than twice `--hole` count as damage. The tool prints a note when closing them made much of the surface.
 - Small parts that differ between model and picture, such as fingers, can receive a neighbour's colours. Several cameras then fit almost equally well, and a tiny change of the input may pick another one.
+- `--hard-surface` knows planes, cylinders, cones and balls. Fillets, bent sheets and freeform faces stay as they are, and a face of less than about 0.1 % of the surface is not looked for.
+- `cutout` needs a plain background that differs from the object. It was tested with made up photos only.
 - Draco and meshopt compressed files must be decompressed first.
 - Highlights and deep folds painted into the picture are only partly removed.
 

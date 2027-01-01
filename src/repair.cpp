@@ -2,6 +2,7 @@
 #include "grid.hpp"
 #include "mk/bvh.hpp"
 #include "mk/parallel.hpp"
+#include "mk/shapes.hpp"
 #include <chrono>
 #include <cstdio>
 #include <numeric>
@@ -280,6 +281,62 @@ void orientOutwards(Mesh& m, const Bvh& bvh, const Grid& g, const Bytes& inside)
     for (size_t t = 0; t < nt; t++)
         if (vote[t]) sum[root(uint32_t(t))] += double(vote[t]) * length(cross(corner(t, 1) - corner(t, 0), corner(t, 2) - corner(t, 0)));
     for (size_t t = 0; t < nt; t++) if (sum[root(uint32_t(t))] < 0) std::swap(m.idx[t * 3 + 1], m.idx[t * 3 + 2]);
+}
+
+// Eigenvectors of a symmetric 3x3 matrix (Jacobi rotations).
+void eigen3(double a[3][3], double v[3][3]) {
+    for (int i = 0; i < 3; i++) for (int j = 0; j < 3; j++) v[i][j] = i == j;
+    for (int sweep = 0; sweep < 12; sweep++)
+        for (int p = 0; p < 2; p++)
+            for (int q = p + 1; q < 3; q++) {
+                if (std::fabs(a[p][q]) < 1e-15) continue;
+                const double th = (a[q][q] - a[p][p]) / (2 * a[p][q]), t = (th >= 0 ? 1 : -1) / (std::fabs(th) + std::sqrt(th * th + 1)), c = 1 / std::sqrt(t * t + 1), s = t * c;
+                for (int k = 0; k < 3; k++) { const double x = a[k][p], y = a[k][q]; a[k][p] = c * x - s * y; a[k][q] = s * x + c * y; }
+                for (int k = 0; k < 3; k++) { const double x = a[p][k], y = a[q][k]; a[p][k] = c * x - s * y; a[q][k] = s * x + c * y; }
+                for (int k = 0; k < 3; k++) { const double x = v[k][p], y = v[k][q]; v[k][p] = c * x - s * y; v[k][q] = s * x + c * y; }
+            }
+}
+
+// Edge or corner of the input inside one cell: the point closest to the tangent planes at the places
+// where the cell's edges cross the surface (Ju et al. 2002). Coordinates are in cells, `at` are the crossings.
+// Returns false when the surface is flat or round there, or when the point would not lie on the input.
+bool cellFeature(const Mesh& src, const Bvh& bvh, V3 corner, float h, const V3* at, int n, V3& out) {
+    V3 mid{0, 0, 0};
+    for (int i = 0; i < n; i++) mid += at[i] / float(n);
+    V3 nrm[12];
+    for (int i = 0; i < n; i++) {
+        const ClosestHit c = bvh.closest(corner + at[i] * h, h * 0.25f);
+        if (c.tri < 0) return false;
+        const uint32_t* q = &src.idx[size_t(c.tri) * 3];
+        nrm[i] = normalize(cross(src.pos[q[1]] - src.pos[q[0]], src.pos[q[2]] - src.pos[q[0]]));
+        if (i) continue;
+        bool flat = true; // the other crossings on the plane of the first one: nothing more to look up
+        for (int k = 1; k < n; k++) flat &= std::fabs(dot(nrm[0], at[k] - at[0])) < 0.01f;
+        if (flat) return false;
+    }
+    float least = 1;
+    for (int i = 0; i < n; i++) for (int j = 0; j < i; j++) least = std::min(least, std::fabs(dot(nrm[i], nrm[j])));
+    if (least > 0.87f) return false; // less than 30 degrees
+    double a[3][3] = {}, v[3][3], b[3] = {};
+    for (int i = 0; i < n; i++) {
+        const double d = dot(nrm[i], at[i] - mid);
+        for (int j = 0; j < 3; j++) {
+            b[j] += double(nrm[i][j]) * d;
+            for (int k = 0; k < 3; k++) a[j][k] += double(nrm[i][j]) * double(nrm[i][k]);
+        }
+    }
+    eigen3(a, v);
+    const double top = std::max({a[0][0], a[1][1], a[2][2]});
+    V3 x = mid;
+    for (int k = 0; k < 3; k++) {
+        if (a[k][k] < 0.08 * top) continue; // along an edge: stay in the middle
+        const double w = (v[0][k] * b[0] + v[1][k] * b[1] + v[2][k] * b[2]) / a[k][k];
+        for (int j = 0; j < 3; j++) x[j] += float(w * v[j][k]);
+    }
+    for (int k = 0; k < 3; k++) if (!(x[k] > -0.25f && x[k] < 1.25f)) return false; // belongs to a neighbour
+    if (!(bvh.closest(corner + x * h, h * 0.1f).dist2 < h * h * 0.0025f)) return false; // rounded: nothing is there
+    out = x;
+    return true;
 }
 
 double seconds() { return std::chrono::duration<double>(std::chrono::steady_clock::now().time_since_epoch()).count(); }
@@ -662,6 +719,9 @@ Mesh repairMesh(const Mesh& input, const RepairOptions& opt, RepairReport* repor
 
     // --- dual surface extraction, one vertex per mixed cell (Gibson 1998 surface nets)
     Mesh out;
+    const Bvh bvh(src);
+    std::vector<uint8_t> sharp; // 1 for vertices that sit on an edge or corner of the input
+    std::vector<V3> middle;     // where those vertices would be otherwise
     std::vector<uint8_t> loose; // 1 when most of the cell's crossings have no input surface
     {
         std::vector<uint32_t> cell(N, ~0u);
@@ -681,7 +741,7 @@ Mesh repairMesh(const Mesh& input, const RepairOptions& opt, RepairReport* repor
                             uint32_t m = mask(n);
                             if (m == 0 || m == 255) continue;
                             if (phase) {
-                                V3 s{0, 0, 0};
+                                V3 s{0, 0, 0}, at[12];
                                 int cnt = 0, miss = 0;
                                 for (int a = 0; a < 3; a++)
                                     for (int k = 0; k < 8; k++) {
@@ -696,9 +756,13 @@ Mesh repairMesh(const Mesh& input, const RepairOptions& opt, RepairReport* repor
                                         V3 p{float(k & 1), float(k >> 1 & 1), float(k >> 2)};
                                         p[a] = t;
                                         s += p;
-                                        cnt++;
+                                        at[cnt++] = p;
                                     }
-                                out.pos[c] = g.org + (V3{float(x), float(y), float(z)} + s / float(cnt)) * g.h;
+                                const V3 corner = g.org + V3{float(x), float(y), float(z)} * g.h;
+                                V3 edge;
+                                sharp[c] = opt.sharpEdges && !miss && cellFeature(src, bvh, corner, g.h, at, cnt, edge);
+                                if (opt.sharpEdges) middle[c] = corner + s / float(cnt) * g.h;
+                                out.pos[c] = corner + (sharp[c] ? edge : s / float(cnt)) * g.h;
                                 loose[c] = miss * 2 >= cnt;
                                 cell[n] = c;
                             }
@@ -711,6 +775,8 @@ Mesh repairMesh(const Mesh& input, const RepairOptions& opt, RepairReport* repor
                 for (size_t z = 1; z < count.size(); z++) count[z] += count[z - 1];
                 out.pos.resize(count.back());
                 loose.resize(count.back());
+                sharp.resize(count.back());
+                middle.resize(opt.sharpEdges ? count.back() : 0);
             }
         }
         std::vector<std::vector<uint32_t>> quads(size_t(g.nz));
@@ -739,6 +805,10 @@ Mesh repairMesh(const Mesh& input, const RepairOptions& opt, RepairReport* repor
                 auto nrm = [&](int i0, int i1, int i2) { return normalize(cross(p[i1] - p[i0], p[i2] - p[i0])); };
                 float d02 = dot(nrm(0, 1, 2), nrm(0, 2, 3)), d13 = dot(nrm(0, 1, 3), nrm(1, 2, 3));
                 if (std::fabs(d02 - d13) < 0.01f) d02 -= length2(p[0] - p[2]) / (g.h * g.h) * 0.01f, d13 -= length2(p[1] - p[3]) / (g.h * g.h) * 0.01f;
+                // An edge of the input runs along the line between its vertices, never across it.
+                const int e02 = sharp[v[0]] + sharp[v[2]], e13 = sharp[v[1]] + sharp[v[3]];
+                if (e02 == 2 && e13 < 2) d02 = 3;
+                if (e13 == 2 && e02 < 2) d13 = 3;
                 if (d02 >= d13) out.idx.insert(out.idx.end(), {v[0], v[1], v[2], v[0], v[2], v[3]});
                 else out.idx.insert(out.idx.end(), {v[0], v[1], v[3], v[1], v[2], v[3]});
             }
@@ -750,15 +820,33 @@ Mesh repairMesh(const Mesh& input, const RepairOptions& opt, RepairReport* repor
     Bytes().swap(thin);
 
     // --- put vertices back onto the input surface, fair what has no input underneath
-    Bvh bvh(src);
     orientOutwards(src, bvh, g, inside);
     Adjacency adj = buildAdjacency(out);
     size_t nv = out.pos.size();
+    auto blunt = [&](const std::vector<uint8_t>& undo) {
+        size_t n = 0;
+        for (size_t v = 0; v < nv; v++) if (undo[v] && sharp[v]) { sharp[v] = 0; out.pos[v] = middle[v]; n++; }
+        return n;
+    };
+    if (opt.sharpEdges) { // an edge is a line of such vertices, a few alone sit on noise
+        std::vector<uint8_t> undo(nv, 0), seen(nv, 0);
+        std::vector<uint32_t> line;
+        for (size_t v = 0; v < nv; v++) {
+            if (!sharp[v] || seen[v]) continue;
+            line.assign(1, uint32_t(v));
+            seen[v] = 1;
+            for (size_t k = 0; k < line.size(); k++)
+                for (uint32_t i = adj.start[line[k]]; i < adj.start[line[k] + 1]; i++)
+                    if (sharp[adj.nbr[i]] && !seen[adj.nbr[i]]) { seen[adj.nbr[i]] = 1; line.push_back(adj.nbr[i]); }
+            if (line.size() < 6) for (uint32_t u : line) undo[u] = 1;
+        }
+        blunt(undo);
+    }
     auto smoothStep = [&](const std::vector<uint8_t>* only, float k) {
         std::vector<V3> np = out.pos;
         parallelFor(nv, 16384, [&](size_t b, size_t e, int) {
             for (size_t v = b; v < e; v++) {
-                if (only && !(*only)[v]) continue;
+                if ((only && !(*only)[v]) || sharp[v]) continue;
                 V3 s{0, 0, 0};
                 uint32_t n0 = adj.start[v], n1 = adj.start[v + 1];
                 for (uint32_t i = n0; i < n1; i++) s += out.pos[adj.nbr[i]];
@@ -768,12 +856,12 @@ Mesh repairMesh(const Mesh& input, const RepairOptions& opt, RepairReport* repor
         out.pos.swap(np);
     };
     smoothStep(nullptr, 0.5f);
-    computeNormals(out);
+    computeNormals(out, true);
     std::vector<uint8_t> gen(nv, 0);
     auto project = [&](bool classify) {
         parallelFor(nv, 4096, [&](size_t b, size_t e, int) {
             for (size_t v = b; v < e; v++) {
-                if (!classify && gen[v]) continue;
+                if ((!classify && gen[v]) || sharp[v]) continue;
                 ClosestHit h = bvh.closest(out.pos[v], g.h * 1.6f);
                 bool ok = h.tri >= 0;
                 if (ok) {
@@ -826,15 +914,46 @@ Mesh repairMesh(const Mesh& input, const RepairOptions& opt, RepairReport* repor
         std::vector<uint8_t> fixedMask(nv);
         for (size_t v = 0; v < nv; v++) fixedMask[v] = !gen[v];
         smoothStep(&fixedMask, 0.35f);
-        computeNormals(out);
+        computeNormals(out, true);
         project(false);
+    }
+    for (int pass = 0; opt.sharpEdges && pass < 4; pass++) { // where the surface folds back on itself, the point was not meant for this vertex
+        std::vector<std::pair<uint64_t, uint32_t>> edges;
+        for (size_t t = 0; t < out.idx.size(); t += 3) {
+            if (!sharp[out.idx[t]] && !sharp[out.idx[t + 1]] && !sharp[out.idx[t + 2]]) continue;
+            for (size_t k = 0; k < 3; k++) {
+                const uint64_t a = out.idx[t + k], b = out.idx[t + (k + 1) % 3];
+                edges.push_back({a < b ? a << 32 | b : b << 32 | a, uint32_t(t)});
+            }
+        }
+        std::sort(edges.begin(), edges.end());
+        auto face = [&](size_t t) { // three vertices in a line along an edge say nothing
+            const V3 n = cross(out.pos[out.idx[t + 1]] - out.pos[out.idx[t]], out.pos[out.idx[t + 2]] - out.pos[out.idx[t]]);
+            return length(n) < 0.06f * g.h * g.h ? V3{0, 0, 0} : normalize(n);
+        };
+        std::vector<uint8_t> undo(nv, 0);
+        for (size_t i = 0; i + 1 < edges.size(); i++)
+            if (edges[i].first == edges[i + 1].first && dot(face(edges[i].second), face(edges[i + 1].second)) < -0.7f)
+                for (uint32_t t : {edges[i].second, edges[i + 1].second}) for (size_t k = 0; k < 3; k++) undo[out.idx[t + k]] = 1;
+        if (!blunt(undo)) break;
+        for (size_t v = 0; v < nv; v++) if (undo[v] && !gen[v]) { // as the others: onto the surface
+            const ClosestHit h = bvh.closest(out.pos[v], g.h * 1.6f);
+            if (h.tri >= 0) out.pos[v] = h.point;
+        }
     }
     log("projection and fairing");
     if (opt.polish > 0) {
         denoise(out, 3, 0.35, opt.polish * g.h);
         log("denoise");
     }
-    computeNormals(out);
+    if (opt.hardSurface > 0) {
+        ShapeOptions so;
+        so.tolerance = opt.hardSurface;
+        so.verbose = opt.verbose;
+        fitShapes(out, so);
+        log("flat and round faces");
+    }
+    computeNormals(out, true);
 
     // --- report
     rep.after = analyzeTopology(out);

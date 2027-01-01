@@ -220,6 +220,7 @@ Model bakeModel(const Mesh& high, const SurfaceColor* color, const BakeOptions& 
         }
     }
     low = unwrap(low, opt.texture, opt.padding, &r.charts, &r.utilization);
+    if (opt.hardEdges > 0) splitHardEdges(low, opt.hardEdges);
     computeTangents(low);
     r.topology = analyzeTopology(low); // of what is saved
     r.triangles = low.triangleCount();
@@ -232,6 +233,7 @@ Model bakeModel(const Mesh& high, const SurfaceColor* color, const BakeOptions& 
         for (size_t i = 0; i < c.size(); i++) c[i] = {(low.uv[i].x + ox / float(T)) * 2 - 1, 1 - (low.uv[i].y + oy / float(T)) * 2, 0, 1};
         return c;
     };
+    const std::vector<V3> sharp = opt.hardEdges > 0 ? cornerNormals(high, opt.hardEdges) : std::vector<V3>();
     Model out;
     Material& mt = out.material;
     mt.normalTex = Image(T, T, {0.5f, 0.5f, 1, 1});
@@ -301,7 +303,8 @@ Model bakeModel(const Mesh& high, const SurfaceColor* color, const BakeOptions& 
                 if (!main) continue;
                 ncov[i] = 1;
                 const uint32_t* q = &high.idx[size_t(tri) * 3];
-                V3 hn = normalize(high.nrm[q[0]] * (1 - u - v) + high.nrm[q[1]] * u + high.nrm[q[2]] * v);
+                const V3* c3 = sharp.empty() ? nullptr : &sharp[size_t(tri) * 3];
+                V3 hn = c3 ? normalize(c3[0] * (1 - u - v) + c3[1] * u + c3[2] * v) : normalize(high.nrm[q[0]] * (1 - u - v) + high.nrm[q[1]] * u + high.nrm[q[2]] * v);
                 V4 ta = interpolate(rb, i, low.tan, low.idx.data());
                 V3 tx = ta.xyz(), bt = cross(n, tx) * low.tan[low.idx[size_t(rb.tri[i]) * 3]].w;
                 // Solve hn = x*T + y*B + z*N for the unnormalised interpolated frame.

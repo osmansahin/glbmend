@@ -10,6 +10,7 @@
 #include "mk/raster.hpp"
 #include "mk/render.hpp"
 #include "mk/repair.hpp"
+#include "mk/shapes.hpp"
 #include "mk/scene.hpp"
 #include "../src/grid.hpp"
 #include <algorithm>
@@ -282,6 +283,101 @@ static void testRepair() {
     CHECK(r.after.watertight());
     CHECK(r.devMax < 0.002);
     CHECK(r.covP99 < 0.004);
+}
+
+static void testSharpEdges() {
+    // A box keeps its edges and corners, whether it stands along the grid or not; a ball gets none.
+    for (int turned = 0; turned < 2; turned++) {
+        Mesh m = weldPositions(cube(0.5f));
+        const float c = std::cos(0.5f), s = std::sin(0.5f);
+        auto turn = [&](V3 p) { return turned ? V3{c * p.x - s * p.y, s * p.x + c * p.y, p.z} * 0.9f : p; };
+        for (V3& p : m.pos) p = turn(p);
+        const Bounds b = boundsOf(m);
+        const double voxel = std::max({b.size().x, b.size().y, b.size().z}) / 96;
+        double worst[2] = {}, mean[2] = {};
+        for (int sharp = 0; sharp < 2; sharp++) {
+            RepairOptions o = quiet(96);
+            o.sharpEdges = sharp;
+            RepairReport r;
+            const Mesh out = repairMesh(m, o, &r);
+            CHECK(r.after.watertight() && r.after.euler == 2 && r.after.nonManifoldVertices == 0);
+            NEAR(r.after.volume, r.before.volume, sharp ? 2e-4 : 5e-3);
+            const Bvh bvh(out);
+            int n = 0;
+            for (size_t t = 0; t < m.idx.size(); t++) { // along every side of every triangle that is an edge of the box
+                const V3 p = m.pos[m.idx[t]], q = m.pos[m.idx[t / 3 * 3 + (t + 1) % 3]];
+                if (length(p - q) > (turned ? 0.95f : 1.05f)) continue; // a diagonal
+                for (int k = 0; k <= 50; k++) {
+                    const double d = std::sqrt(double(bvh.closest(lerp(p, q, float(k) / 50)).dist2)) / voxel;
+                    worst[sharp] = std::max(worst[sharp], d);
+                    mean[sharp] += d;
+                    n++;
+                }
+            }
+            mean[sharp] /= std::max(1, n);
+            CHECK(n > 200);
+        }
+        std::printf("  box edges: %.3f voxels off on average, %.3f at most; without the step %.3f and %.3f\n", mean[1], worst[1], mean[0], worst[0]);
+        CHECK(mean[1] < 0.02 && worst[1] < 0.35);
+        CHECK(mean[0] > 0.1); // the test can tell the difference
+    }
+    RepairReport a, b;
+    RepairOptions o = quiet(96);
+    const Mesh with = repairMesh(sphere(96, 48, 0.5f), o, &a);
+    o.sharpEdges = false;
+    const Mesh without = repairMesh(sphere(96, 48, 0.5f), o, &b);
+    CHECK(with.pos.size() == without.pos.size() && !std::memcmp(with.pos.data(), without.pos.data(), with.pos.size() * sizeof(V3)));
+}
+
+static void testFlatAndRoundFaces() {
+    // A wavy box with rounded edges becomes flat and sharp, a wavy ball round.
+    auto wavy = [](const Mesh& in) {
+        RepairOptions o = quiet(96);
+        o.sharpEdges = false;
+        RepairReport r;
+        Mesh m = repairMesh(in, o, &r);
+        computeNormals(m);
+        for (size_t v = 0; v < m.pos.size(); v++) {
+            const V3 p = m.pos[v];
+            m.pos[v] = p + m.nrm[v] * (0.001f * (std::sin(23 * p.x + 11 * p.y) + std::sin(19 * p.z - 13 * p.x)));
+        }
+        return m;
+    };
+    ShapeOptions so;
+    so.verbose = false;
+    so.tolerance = 0.006;
+    Mesh m = wavy(weldPositions(cube(0.5f)));
+    auto offBox = [](const Mesh& q) {
+        double worst = 0;
+        for (const V3& p : q.pos) worst = std::max(worst, std::fabs(double(std::max({std::fabs(p.x), std::fabs(p.y), std::fabs(p.z)})) - 0.5));
+        return worst;
+    };
+    const double before = offBox(m);
+    ShapeReport r = fitShapes(m, so);
+    CHECK(r.planes == 6 && !r.cylinders && !r.cones && !r.balls);
+    CHECK(r.covered > 0.99);
+    const Topology t = analyzeTopology(m);
+    CHECK(t.closedManifold() && t.euler == 2);
+    std::printf("  wavy box: at most %.5f off before, %.5f after\n", before, offBox(m));
+    CHECK(before > 0.0015 && offBox(m) < 0.0007);
+    NEAR(t.volume, 1, 0.003);
+    const size_t vertices = m.pos.size();
+    splitHardEdges(m, 40);
+    CHECK(m.pos.size() > vertices && analyzeTopology(m).closedManifold());
+    size_t upright = 0;
+    for (const V3& n : m.nrm) upright += std::max({std::fabs(n.x), std::fabs(n.y), std::fabs(n.z)}) > 0.999f;
+    CHECK(double(upright) > 0.99 * double(m.nrm.size())); // no normal leans over an edge
+
+    Mesh b = wavy(sphere(96, 48, 0.5f));
+    r = fitShapes(b, so);
+    CHECK(r.balls == 1 && !r.planes && !r.cylinders && !r.cones);
+    double lo = 1, hi = 0;
+    for (const V3& p : b.pos) { lo = std::min(lo, double(length(p))); hi = std::max(hi, double(length(p))); }
+    CHECK(hi - lo < 0.001);
+    so.tolerance = 0.2;
+    bool refused = false;
+    try { fitShapes(b, so); } catch (const std::exception&) { refused = true; }
+    CHECK(refused);
 }
 
 static void testDecimate() {
@@ -1151,23 +1247,29 @@ static void testPictureFromAbove() {
 // Half a melon seen from above: the pale cut face reaches the outline at the back, the rind shows
 // at the front only. Behind the rim the rind goes on, because everything that looks down is rind.
 static void testHiddenSideFollowsTheProfile() {
-    Mesh m = sphere(192, 96, 1);
-    for (V3& p : m.pos) p = {p.x * 0.5f, std::min(p.y, 0.f) * 0.45f, p.z * 0.5f};
-    m = weldPositions(m);
-    computeNormals(m);
-    const ReferenceView v = frontPicture(m, [](V3 p) { return p.y > -0.004f ? V4{0.93f, 0.89f, 0.68f, 1} : V4{0.78f, 0.5f, 0.12f, 1}; }, 290, 55);
-    SurfaceColor c;
-    c.build(m, {v}, quietColor());
-    const auto col = c.vertexColors();
-    size_t rind = 0, below = 0, face = 0, top = 0;
-    for (size_t i = 0; i < col.size(); i++) {
-        const bool orange = col[i].x > 3 * col[i].z;
-        if (m.pos[i].y < -0.06f) { below++; rind += orange; }
-        else if (m.pos[i].y > -1e-6f && std::hypot(m.pos[i].x, m.pos[i].z) < 0.45f) { top++; face += !orange; }
+    for (int repaired = 0; repaired < 2; repaired++) { // as modelled, and with the sharp rim that the repair gives it
+        Mesh m = sphere(192, 96, 1);
+        for (V3& p : m.pos) p = {p.x * 0.5f, std::min(p.y, 0.f) * 0.45f, p.z * 0.5f};
+        m = weldPositions(m);
+        if (repaired) {
+            RepairReport r;
+            m = repairMesh(m, quiet(192), &r);
+        }
+        computeNormals(m, repaired);
+        const ReferenceView v = frontPicture(m, [](V3 p) { return p.y > -0.004f ? V4{0.93f, 0.89f, 0.68f, 1} : V4{0.78f, 0.5f, 0.12f, 1}; }, 290, 55);
+        SurfaceColor c;
+        c.build(m, {v}, quietColor());
+        const auto col = c.vertexColors();
+        size_t rind = 0, below = 0, face = 0, top = 0;
+        for (size_t i = 0; i < col.size(); i++) {
+            const bool orange = col[i].x > 3 * col[i].z;
+            if (m.pos[i].y < -0.06f) { below++; rind += orange; }
+            else if (m.pos[i].y > (repaired ? -1e-3f : -1e-6f) && std::hypot(m.pos[i].x, m.pos[i].z) < 0.45f) { top++; face += !orange; }
+        }
+        std::printf("  melon: %.3f of the outside is rind, %.3f of the cut face is not\n", double(rind) / double(below), double(face) / double(std::max<size_t>(1, top)));
+        CHECK(double(rind) > 0.97 * double(below));
+        CHECK(top > 0 && double(face) > 0.97 * double(top));
     }
-    std::printf("  melon: %.3f of the outside is rind, %.3f of the cut face is not\n", double(rind) / double(below), double(face) / double(std::max<size_t>(1, top)));
-    CHECK(double(rind) > 0.97 * double(below));
-    CHECK(top > 0 && double(face) > 0.97 * double(top));
 }
 
 // The bright middle of a belly borders on the dark stand and on darker parts of its own metal. It
@@ -1531,7 +1633,7 @@ static void testRealModel(const std::string& glb, const std::string& png, double
 }
 
 int main(int argc, char** argv) {
-    struct T { const char* name; void (*f)(); } tests[] = {{"math", testMath}, {"rasteriser", testRaster}, {"bvh", testBvh}, {"topology and glb", testTopologyAndGlb}, {"repair", testRepair}, {"simplification", testDecimate}, {"camera recovery", testCameraRecovery}, {"colour and baking", testColorAndBake}, {"two views", testTwoViews}, {"raw colour hint", testRawColourHint}, {"thin parts", testThinPartsAreNoFlakes}, {"tones", testTonesOfOneMaterial}, {"mirror", testMirroredView}, {"openwork", testOpenworkReduction},
+    struct T { const char* name; void (*f)(); } tests[] = {{"math", testMath}, {"rasteriser", testRaster}, {"bvh", testBvh}, {"topology and glb", testTopologyAndGlb}, {"repair", testRepair}, {"sharp edges", testSharpEdges}, {"flat and round", testFlatAndRoundFaces}, {"simplification", testDecimate}, {"camera recovery", testCameraRecovery}, {"colour and baking", testColorAndBake}, {"two views", testTwoViews}, {"raw colour hint", testRawColourHint}, {"thin parts", testThinPartsAreNoFlakes}, {"tones", testTonesOfOneMaterial}, {"mirror", testMirroredView}, {"openwork", testOpenworkReduction},
         {"parallel errors", testParallelErrors}, {"broken input", testBrokenInput}, {"many shells", testManyShells}, {"grid distance", testGridDistance}, {"reversed input", testReversedInput}, {"repeatable", testRepeatable}, {"any size", testAnySize},
         {"dense bake", testDenseBake}, {"materials, samples", testMaterialsAndSamples}, {"split and separate", testSplitAndSeparateParts}, {"view weight", testViewWeight}, {"mask needed", testMaskNeeded}, {"detail alignment", testDetailAlignment},
         {"foreign glb", testForeignGlb}, {"locale and paths", testLocaleAndPaths}, {"deep tree", testDeepTree}, {"thread count", testThreadCountChanges}, {"seam lighting", testSeamLighting}, {"many regions", testManyRegions},

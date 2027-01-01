@@ -47,7 +47,11 @@ Mesh weldPositions(const Mesh& m, std::vector<uint32_t>* newIndex = nullptr);
 size_t dropNonFinite(Mesh& m);
 // Component id for every triangle; returns the component count.
 int triangleComponents(const Mesh& m, std::vector<int>& comp);
-void computeNormals(Mesh& m); // angle weighted
+void computeNormals(Mesh& m, bool weakSlivers = false); // angle weighted; slivers count less if asked, as the repair needs it
+// One normal per triangle corner, averaged only over triangles that meet at less than `degrees`.
+std::vector<V3> cornerNormals(const Mesh& m, double degrees);
+// The same as vertex normals: a vertex on a sharp edge becomes one vertex per side. Positions stay equal.
+void splitHardEdges(Mesh& m, double degrees);
 std::vector<std::vector<uint32_t>> vertexNeighbors(const Mesh& m);
 // Compressed vertex adjacency (CSR).
 struct Adjacency {

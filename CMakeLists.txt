@@ -43,6 +43,11 @@ if(MSVC)
   target_compile_options(mk PRIVATE /W4 /wd4458 /wd4456)
 else()
   target_compile_options(mk PRIVATE -Wall)
+  # Joining a product and a sum into one operation, as compilers do for ARM, moves decisions in tie cases.
+  # Without it every machine gets the same surface.
+  foreach(t mk mk_third_party)
+    target_compile_options(${t} PRIVATE -ffp-contract=off)
+  endforeach()
   if(MK_AVX2 AND CMAKE_SYSTEM_PROCESSOR MATCHES "x86_64|AMD64|amd64")
     target_compile_options(mk PRIVATE -mavx2)
   endif()
@@ -69,6 +74,8 @@ if(MK_BUILD_TESTS AND EXISTS ${CMAKE_SOURCE_DIR}/tests/tests.cpp)
   if(MSVC)
     target_compile_options(mk_tests PRIVATE /O2 /utf-8)
   endif()
+  add_executable(mk_quality tests/quality.cpp) # a measuring tool, not a test
+  target_link_libraries(mk_quality PRIVATE mk)
   # Independent parts, so that `ctest -j 8` finishes sooner.
   foreach(part RANGE 1 13)
     add_test(NAME unit_${part} COMMAND mk_tests --part ${part}/13)

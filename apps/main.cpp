@@ -4,7 +4,9 @@
 #include "mk/color.hpp"
 #include "mk/files.hpp"
 #include "mk/glb.hpp"
+#include "mk/mask.hpp"
 #include "mk/parallel.hpp"
+#include "mk/parts.hpp"
 #include "mk/render.hpp"
 #include "mk/repair.hpp"
 #include "mk/scene.hpp"
@@ -119,6 +121,54 @@ static void keepInputs(const std::vector<std::string>& inputs, const std::vector
 }
 constexpr int kStrictExit = 3; // finished, but --strict found warnings
 
+// --- what a file holds, before something is done to it
+
+// repair, color and finish turn everything into one surface. This names what a file would lose by that.
+static bool fidelityGuard(const std::string& path) {
+    const FidelityProfile f = inspectFidelity(path);
+    std::printf("FIDELITY {\"legacy_eligible\":%s,\"quality_accepted\":false,\"nodes\":%zu,\"active_nodes\":%zu,\"mesh_instances\":%zu,\"primitives\":%zu,\"materials\":%zu,\"textures\":%zu,\"animations\":%zu,\"skins\":%zu,\"morph_targets\":%zu,\"reasons\":[",
+                f.eligible() ? "true" : "false", f.nodes, f.activeNodes, f.meshInstances, f.primitives, f.materials, f.textures, f.animations, f.skins, f.morphTargets);
+    for (size_t i = 0; i < f.reasons.size(); i++) std::printf("%s\"%s\"", i ? "," : "", f.reasons[i].c_str());
+    std::printf("]}\n");
+    return f.eligible();
+}
+static int cmdFidelity(const Args& a) { return fidelityGuard(a.pos[0]) ? 0 : kStrictExit; }
+
+static int cmdRawTopology(const Args& a) {
+    const auto reports = inspectRawTopology(a.pos[0]);
+    std::printf("{\"scope\":\"raw_primitive_not_welded\",\"primitives\":[");
+    for (size_t i = 0; i < reports.size(); i++) {
+        const auto& r = reports[i];
+        std::printf("%s{\"mesh\":%zu,\"primitive\":%zu,\"indexed\":%s,\"vertices\":%zu,\"used\":%zu,\"triangles\":%zu,\"degenerate\":%zu,\"open_edges\":%zu,\"nonmanifold_edges\":%zu,\"inconsistent_edges\":%zu,\"disconnected_fans\":%zu}",
+                    i ? "," : "", r.mesh, r.primitive, r.indexed ? "true" : "false", r.vertices, r.used, r.triangles, r.degenerate, r.openEdges, r.nonmanifoldEdges, r.inconsistentEdges, r.disconnectedFans);
+    }
+    std::printf("]}\n");
+    return 0;
+}
+
+// compare-geometry source.glb candidate.glb --max-percent 0.1 [--preserve-components]
+// The largest distance counts, not only a percentile: a small missing part shows nowhere else.
+static int cmdCompareGeometry(const Args& a) {
+    const double limit = a.num("max-percent", -1);
+    if (!(limit >= 0 && limit <= 100)) throw std::runtime_error("--max-percent must be given, 0 to 100 percent of the longest side");
+    auto read = [](const std::string& path) {
+        Mesh m = loadGlb(path).mesh;
+        compact(m); // vertices that no triangle uses must not stretch the size
+        return m;
+    };
+    const Mesh source = read(a.pos[0]), candidate = read(a.pos[1]);
+    const V3 size = boundsOf(source).size();
+    const double side = std::max({size.x, size.y, size.z});
+    if (!(side > 0)) throw std::runtime_error("the source has no size");
+    const SurfaceGap there = surfaceGap(source, candidate), back = surfaceGap(candidate, source);
+    const size_t before = analyzeTopology(source).components, after = analyzeTopology(candidate).components;
+    const double percent = 100 * std::max(there.max, back.max) / side;
+    const bool ok = percent <= limit && (!a.has("preserve-components") || before == after);
+    std::printf("GEOMETRY {\"sampled_pass\":%s,\"quality_accepted\":false,\"source_samples\":%zu,\"candidate_samples\":%zu,\"source_to_candidate_p99\":%.9g,\"candidate_to_source_p99\":%.9g,\"source_to_candidate_max\":%.9g,\"candidate_to_source_max\":%.9g,\"maximum_percent\":%.9g,\"source_components\":%zu,\"candidate_components\":%zu}\n",
+                ok ? "true" : "false", there.samples, back.samples, there.p99, back.p99, there.max, back.max, percent, before, after);
+    return ok ? 0 : kStrictExit;
+}
+
 static void printTopology(const char* label, const Mesh& m) {
     Topology t = analyzeTopology(m);
     Bounds b = boundsOf(m);
@@ -169,7 +219,14 @@ static RepairOptions repairOptions(const Args& a) {
     o.flakeThickness = a.num("flake", o.flakeThickness);
     o.minComponent = a.num("min-component", o.minComponent);
     o.polish = a.num("polish", o.polish);
+    o.hardSurface = a.num("hard-surface", 0) / 100;
     return o;
+}
+// Flat faces want edges that also shade sharp.
+static double hardEdges(const Args& a) {
+    const double d = a.num("hard-edges", a.num("hard-surface", 0) > 0 ? 40 : 0);
+    if (d < 0 || d > 180) throw std::runtime_error("--hard-edges must be an angle between 0 and 180 degrees");
+    return d;
 }
 static void printRepair(const RepairReport& r, Findings& f) {
     std::printf("repair: %zu of %zu input shells removed, %zu flakes (%zu voxels), %zu loose solids, %zu ambiguous nodes fixed, %zu new patches (%.2f %% of vertices)\n",
@@ -187,8 +244,10 @@ static void checkSurface(const std::string& what, const Topology& t, Findings& f
 }
 // repair in.glb out.glb [--res 512] [--hole 0.012] [--flake 0.0085] [--polish 0]
 static int cmdRepair(const Args& a) {
+    if(a.has("fidelity-guard") && !fidelityGuard(a.pos[0])) return kStrictExit;
     keepInputs({a.pos[0]}, {a.pos[1]});
     createParentFolder(a.pos[1]);
+    const double edges = hardEdges(a);
     Findings found;
     Model m = load(a.pos[0], found);
     RepairReport r;
@@ -201,6 +260,7 @@ static int cmdRepair(const Args& a) {
         o.mesh.col.assign(o.mesh.pos.size(), {0.6f, 0.6f, 0.6f});
         for (size_t i = 0; i < gen.size(); i++) if (gen[i]) o.mesh.col[i] = {0.9f, 0.1f, 0.05f};
     }
+    if (edges > 0) splitHardEdges(o.mesh, edges);
     saveGlb(a.pos[1], o);
     return a.has("strict") && !found.warnings.empty() ? kStrictExit : 0;
 }
@@ -305,6 +365,7 @@ static void printRegions(const SurfaceColor& c) {
 }
 // color clean.glb out.glb --ref image.png,azimuth ... writes vertex colours (debug aid)
 static int cmdColor(const Args& a) {
+    if(a.has("fidelity-guard") && !fidelityGuard(a.pos[0])) return kStrictExit;
     std::vector<std::string> inputs{a.pos[0]};
     for (auto& s : a.all("ref")) inputs.push_back(fileAndValues(s, 3)[0]);
     for (auto& s : a.all("spread-mask")) inputs.push_back(s);
@@ -334,6 +395,7 @@ static BakeOptions bakeOptions(const Args& a) {
     BakeOptions o;
     o.roughness = float(a.num("roughness", o.roughness));
     o.metallic = float(a.num("metallic", o.metallic));
+    o.hardEdges = hardEdges(a);
     o.samples = a.integer("samples", o.samples);
     if (o.samples < 1 || o.samples > 16) throw std::runtime_error("--samples must be between 1 and 16");
     for (auto& s : a.all("material")) { // r,g,b,roughness,metallic with sRGB 0..255 colours
@@ -409,6 +471,8 @@ static std::string jsonList(const std::vector<std::string>& v) {
 
 // finish in.glb outdir/name --ref image,azimuth [--ref ...] [--lod triangles,texture]... : the whole pipeline
 static int cmdFinish(const Args& a) {
+    if(a.has("fidelity-guard") && (!fidelityGuard(a.pos[0]) ||
+        (a.has("clean") && !fidelityGuard(a.str("clean"))))) return kStrictExit;
     double t0 = now();
     // Everything that can be wrong with the arguments shows before the long computation.
     const BakeOptions baking = bakeOptions(a);
@@ -435,7 +499,7 @@ static int cmdFinish(const Args& a) {
     if (reused) {
         clean = weldPositions(load(a.str("clean"), found).mesh);
         rr.after = analyzeTopology(clean);
-        for (const char* k : {"res", "hole", "patch", "vessel", "flake", "min-component", "polish"})
+        for (const char* k : {"res", "hole", "patch", "vessel", "flake", "min-component", "polish", "hard-surface"})
             if (a.has(k)) found.note(std::string("--") + k + " has no effect together with --clean");
     } else {
         clean = repairMesh(in.mesh, repairing, &rr);
@@ -443,7 +507,7 @@ static int cmdFinish(const Args& a) {
     }
     checkSurface("the repaired surface", rr.after, found);
     clean.col.clear();
-    computeNormals(clean);
+    computeNormals(clean, true);
     if (!a.has("no-raw-color")) colouring.rawColor = surfaceColors(in, clean.pos);
     const size_t given = views.size();
     if (a.has("mirror")) {
@@ -560,6 +624,70 @@ static int cmdScene(const Args& a) {
     return 0;
 }
 
+// cutout photo.jpg picture.png [--tolerance 1] [--no-holes] [--no-shadow]
+static int cmdCutout(const Args& a) {
+    MaskOptions o;
+    o.tolerance = a.num("tolerance", o.tolerance);
+    o.holes = !a.has("no-holes");
+    o.shadow = !a.has("no-shadow");
+    keepInputs({a.pos[0]}, {a.pos[1]});
+    const Image photo = loadImage(a.pos[0]);
+    if (maskProblem(photo).empty()) throw std::runtime_error(a.pos[0] + " has a mask already");
+    MaskReport r;
+    const Image im = cutOut(photo, o, &r);
+    createParentFolder(a.pos[1]);
+    savePng(a.pos[1], im, true);
+    for (auto& w : r.warnings) std::fprintf(stderr, "warning: %s\n", w.c_str());
+    std::printf("cut out: the object covers %.1f %% of the picture, %zu openings show the background, background noise %.2f\n", r.objectShare * 100, r.holes, r.backgroundNoise);
+    std::printf("note: look at the edges before you go on; what has the colour of the background cannot be told from it\n");
+    return a.has("strict") && !r.warnings.empty() ? kStrictExit : 0;
+}
+
+// parts in.glb out.glb [--max-error 0.01] [--look name=steel[,#rrggbb]]... [--drop-hidden] [--report file.json]
+static int cmdParts(const Args& a) {
+    PartsOptions o;
+    o.maxError = a.num("max-error", o.maxError * 100) / 100;
+    o.dropHidden = a.has("drop-hidden");
+    for (auto& s : a.all("look")) {
+        const size_t eq = s.rfind('=');
+        if (eq == std::string::npos || !eq) throw std::runtime_error("--look needs part=material, for example \"Bolt*=steel\"");
+        Look l;
+        l.part = s.substr(0, eq);
+        l.material = s.substr(eq + 1);
+        const size_t comma = l.material.find(',');
+        if (comma != std::string::npos) {
+            const std::string c = l.material.substr(comma + 1);
+            l.material.erase(comma);
+            if (c.size() != 7 || c[0] != '#' || c.find_first_not_of("0123456789abcdefABCDEF", 1) != std::string::npos) throw std::runtime_error("the colour in --look " + s + " must look like #e5501e");
+            const unsigned long v = std::stoul(c.substr(1), nullptr, 16);
+            l.color = srgbToLinear(V3{float(v >> 16 & 255), float(v >> 8 & 255), float(v & 255)} / 255.f);
+            l.tinted = true;
+        }
+        if (std::find(lookNames().begin(), lookNames().end(), l.material) == lookNames().end()) {
+            std::string all;
+            for (auto& n : lookNames()) all += " " + n;
+            throw std::runtime_error("there is no material called " + l.material + "; known are:" + all);
+        }
+        o.looks.push_back(l);
+    }
+    const std::string report = a.str("report");
+    keepInputs({a.pos[0]}, report.empty() ? std::vector<std::string>{a.pos[1]} : std::vector<std::string>{a.pos[1], report});
+    createParentFolder(a.pos[1]);
+    if (!report.empty()) createParentFolder(report);
+    const PartsReport r = slimParts(a.pos[0], a.pos[1], o);
+    for (auto& n : r.notes) std::printf("note: %s\n", n.c_str());
+    for (auto& h : r.hidden) std::printf("left out, not visible from outside: %s\n", h.c_str());
+    std::printf("parts: %zu, draw calls %zu -> %zu, triangles %zu -> %zu, file %.2f -> %.2f MB\n", r.parts.size(), r.drawsBefore, r.drawsAfter, r.trianglesBefore, r.trianglesAfter, double(r.bytesBefore) / 1e6, double(r.bytesAfter) / 1e6);
+    std::printf("largest distance between the surfaces before and after: %.4f %% of the longest side (%.4g in file units), allowed %.4f %%\n", r.deviation * 100, r.deviation * r.longestSide, o.maxError * 100);
+    if (!report.empty()) {
+        std::string js = text("{\n  \"tool\": \"" MK_PUBLIC_NAME " " MK_VERSION "\",\n  \"draw_calls\": [%zu, %zu],\n  \"triangles\": [%zu, %zu],\n  \"bytes\": [%zu, %zu],\n  \"longest_side\": %.6g,\n  \"deviation_percent\": %.5f,\n  \"parts\": [", r.drawsBefore, r.drawsAfter, r.trianglesBefore, r.trianglesAfter, r.bytesBefore, r.bytesAfter, r.longestSide, r.deviation * 100);
+        for (size_t i = 0; i < r.parts.size(); i++) js += std::string(i ? "," : "") + "\n    {\"name\": " + jsonString(r.parts[i].name) + text(", \"triangles\": [%zu, %zu], \"deviation_percent\": %.5f}", r.parts[i].trianglesBefore, r.parts[i].trianglesAfter, r.parts[i].deviation * 100);
+        js += "\n  ],\n  \"hidden\": " + jsonList(r.hidden) + ",\n  \"notes\": " + jsonList(r.notes) + "\n}\n";
+        writeFile(report, {{js.data(), js.size()}});
+    }
+    return 0;
+}
+
 int main(int argc, char** argv) {
     std::vector<std::string> args(argv, argv + argc);
 #ifdef _WIN32
@@ -581,10 +709,15 @@ int main(int argc, char** argv) {
     // What a command takes: files, options (`*` may be repeated, `!` stands alone, every other one
     // takes the argument that follows it). A misspelt option must not pass for a finished job.
     struct Command { std::function<int(const Args&)> run; size_t least, most; const char *files, *options; };
-    const std::string fit = " azimuth-tolerance elevation-tolerance no-edges! no-elastic!", repairs = " res hole patch vessel flake min-component polish strict!", colours = " ref* spread-mask* regions merge delight detail" + fit;
-    const std::string finishing = repairs + colours + " mirror! no-raw-color! clean lod* samples roughness metallic material* height face-front!", marking = repairs + " mark!", aligning = " azimuth elevation overlay" + fit, showing = colours + " show-regions!";
+    const std::string fit = " azimuth-tolerance elevation-tolerance no-edges! no-elastic!", repairs = " res hole patch vessel flake min-component polish hard-surface hard-edges strict! fidelity-guard!", colours = " ref* spread-mask* regions merge delight detail" + fit;
+    const std::string finishing = repairs + colours + " mirror! no-raw-color! clean lod* samples roughness metallic material* height face-front!", marking = repairs + " mark!", aligning = " azimuth elevation overlay" + fit, showing = colours + " show-regions! fidelity-guard!";
     const std::map<std::string, Command> cmds = {
         {"info", {cmdInfo, 1, 1000000, "file.glb...", ""}},
+        {"cutout", {cmdCutout, 2, 2, "photo.jpg picture.png", " tolerance no-holes! no-shadow! strict!"}},
+        {"parts", {cmdParts, 2, 2, "input.glb output.glb", " max-error look* drop-hidden! report"}},
+        {"fidelity", {cmdFidelity, 1, 1, "file.glb", ""}},
+        {"raw-topology", {cmdRawTopology, 1, 1, "file.glb", ""}},
+        {"compare-geometry", {cmdCompareGeometry, 2, 2, "source.glb candidate.glb", " max-percent preserve-components!"}},
         {"panel", {cmdPanel, 2, 2, "input.glb output.png", " front view* shade size cols"}},
         {"repair", {cmdRepair, 2, 2, "input.glb output.glb", marking.c_str()}},
         {"align", {cmdAlign, 2, 2, "model.glb reference.png", aligning.c_str()}},

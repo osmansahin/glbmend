@@ -296,11 +296,14 @@ int triangleComponents(const Mesh& m, std::vector<int>& comp) {
     return n;
 }
 
-void computeNormals(Mesh& m) {
+void computeNormals(Mesh& m, bool weakSlivers) {
     std::vector<V3> n(m.pos.size());
     for (size_t t = 0; t < m.idx.size(); t += 3) {
         V3 p[3] = {m.pos[m.idx[t]], m.pos[m.idx[t + 1]], m.pos[m.idx[t + 2]]};
-        V3 f = normalize(cross(p[1] - p[0], p[2] - p[0]));
+        V3 f = cross(p[1] - p[0], p[2] - p[0]);
+        // The normal of a sliver that a vertex was pulled into is mostly rounding, while one of its angles is as wide as can be: it counts less.
+        const float longest = std::max({length2(p[1] - p[0]), length2(p[2] - p[1]), length2(p[0] - p[2])}), area = length(f);
+        f = normalize(f) * (weakSlivers && area < 0.05f * longest ? area / (0.05f * longest) : 1.f);
         for (int k = 0; k < 3; k++) {
             V3 a = normalize(p[(k + 1) % 3] - p[k]), b = normalize(p[(k + 2) % 3] - p[k]);
             n[m.idx[t + size_t(k)]] += f * std::acos(clampf(dot(a, b), -1, 1));
@@ -311,6 +314,83 @@ void computeNormals(Mesh& m) {
         if (length2(v) < 0.5f) v = {0, 1, 0};
     }
     m.nrm = std::move(n);
+}
+
+std::vector<V3> cornerNormals(const Mesh& in, double degrees) {
+    std::vector<uint32_t> id; // corners meet where positions are equal
+    const Mesh w = weldPositions(in, &id);
+    std::vector<uint32_t> idx(in.idx.size());
+    for (size_t i = 0; i < idx.size(); i++) idx[i] = id[in.idx[i]];
+    const size_t nt = idx.size() / 3;
+    std::vector<V3> face(nt);
+    std::vector<float> weight(nt);
+    std::vector<uint32_t> start(w.pos.size() + 1, 0), at(idx.size());
+    for (uint32_t i : idx) start[i + 1]++;
+    for (size_t i = 1; i < start.size(); i++) start[i] += start[i - 1];
+    {
+        std::vector<uint32_t> p(start.begin(), start.end() - 1);
+        for (size_t i = 0; i < idx.size(); i++) at[p[idx[i]]++] = uint32_t(i);
+    }
+    auto P = [&](size_t t, size_t k) { return w.pos[idx[t * 3 + k % 3]]; };
+    for (size_t t = 0; t < nt; t++) {
+        const V3 f = cross(P(t, 1) - P(t, 0), P(t, 2) - P(t, 0));
+        const float longest = std::max({length2(P(t, 1) - P(t, 0)), length2(P(t, 2) - P(t, 1)), length2(P(t, 0) - P(t, 2))}), area = length(f);
+        face[t] = normalize(f);
+        weight[t] = area < 0.05f * longest ? area / (0.05f * longest) : 1.f; // as in computeNormals
+    }
+    // A sliver has no direction of its own: it goes with what lies along its longest side.
+    std::vector<V3> side(face);
+    for (int round = 0; round < 2; round++) {
+        const std::vector<V3> before(side);
+        for (size_t t = 0; t < nt; t++) {
+            if (weight[t] >= 1) continue;
+            size_t k = 0;
+            for (size_t j = 1; j < 3; j++) if (length2(P(t, j + 1) - P(t, j)) > length2(P(t, k + 1) - P(t, k))) k = j;
+            const uint32_t a = idx[t * 3 + k], b = idx[t * 3 + (k + 1) % 3];
+            for (uint32_t i = start[a]; i < start[a + 1]; i++) {
+                const size_t o = at[i] / 3;
+                if (o != t && (idx[o * 3] == b || idx[o * 3 + 1] == b || idx[o * 3 + 2] == b)) { side[t] = before[o]; break; }
+            }
+        }
+    }
+    const float limit = float(std::cos(degrees * kPi / 180));
+    std::vector<V3> out(idx.size());
+    for (size_t i = 0; i < idx.size(); i++) {
+        const size_t t = i / 3;
+        V3 n{0, 0, 0};
+        for (uint32_t j = start[idx[i]]; j < start[idx[i] + 1]; j++) {
+            const size_t o = at[j] / 3, k = at[j] % 3;
+            if (o != t && dot(side[o], side[t]) < limit) continue;
+            const V3 a = normalize(P(o, k + 1) - P(o, k)), b = normalize(P(o, k + 2) - P(o, k));
+            n += face[o] * (weight[o] * std::acos(clampf(dot(a, b), -1, 1)));
+        }
+        n = normalize(n);
+        out[i] = length2(n) > 0.5f ? n : side[t];
+    }
+    return out;
+}
+
+void splitHardEdges(Mesh& m, double degrees) {
+    const std::vector<V3> n = cornerNormals(m, degrees);
+    const Mesh in = std::move(m);
+    m = {};
+    std::vector<std::vector<uint32_t>> made(in.pos.size());
+    m.idx.resize(in.idx.size());
+    for (size_t i = 0; i < n.size(); i++) {
+        const uint32_t v = in.idx[i];
+        uint32_t to = UINT32_MAX;
+        for (uint32_t o : made[v]) if (dot(m.nrm[o], n[i]) > 0.9999f) { to = o; break; }
+        if (to == UINT32_MAX) {
+            to = uint32_t(m.pos.size());
+            made[v].push_back(to);
+            m.pos.push_back(in.pos[v]);
+            m.nrm.push_back(n[i]);
+            if (!in.col.empty()) m.col.push_back(in.col[v]);
+            if (!in.uv.empty()) m.uv.push_back(in.uv[v]);
+            if (!in.tan.empty()) m.tan.push_back(in.tan[v]);
+        }
+        m.idx[i] = to;
+    }
 }
 
 Adjacency buildAdjacency(const Mesh& m) {

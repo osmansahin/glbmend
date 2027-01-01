@@ -6,6 +6,9 @@
 #include <cstring>
 #include <stdexcept>
 #include <tuple>
+#include <unordered_map>
+#include <numeric>
+#include <array>
 
 // Numbers in JSON use a decimal point; atof would follow the locale of the host program.
 static double parseNumber(const char* s) {
@@ -142,6 +145,190 @@ static cgltf_result readForParser(const cgltf_memory_options*, const cgltf_file_
     }
 }
 static void releaseForParser(const cgltf_memory_options*, const cgltf_file_options*, void* data, cgltf_size) { std::free(data); }
+
+// cgltf matches raw property names. Detect escaped keys or undeclared
+// extension objects before admitting any legacy write/geometry comparison.
+static bool hasRiskyJsonKeys(const char* json,size_t n) {
+    if(!json) return true;
+    for(size_t i=0;i<n;) {
+        if(json[i]!='"'){++i;continue;}
+        const size_t begin=++i; bool escaped=false;
+        while(i<n && json[i]!='"') {
+            if(json[i]=='\\'){escaped=true;if(++i>=n)return true;}
+            ++i;
+        }
+        if(i>=n)return true;
+        const size_t end=i++;
+        size_t k=i;
+        while(k<n && (json[k]==' '||json[k]=='\t'||json[k]=='\r'||json[k]=='\n')) ++k;
+        if(k<n && json[k]==':' && (escaped || std::string(json+begin,end-begin)=="extensions"))return true;
+    }
+    return false;
+}
+
+std::vector<RawPrimitiveTopology> inspectRawTopology(const std::string& path) {
+    cgltf_options opt{}; opt.file.read=readForParser; opt.file.release=releaseForParser;
+    cgltf_data* d=nullptr;
+    if(cgltf_parse_file(&opt,path.c_str(),&d)!=cgltf_result_success) throw std::runtime_error("cannot parse embedded GLB");
+    struct Guard { cgltf_data* d; ~Guard(){cgltf_free(d);} } guard{d};
+    if(d->file_type!=cgltf_file_type_glb || !d->asset.version || std::strcmp(d->asset.version,"2.0") ||
+       d->buffers_count!=1 || d->buffers[0].uri || !d->bin || d->buffers[0].size>d->bin_size ||
+       d->bin_size-d->buffers[0].size>3 || cgltf_validate(d)!=cgltf_result_success)
+        throw std::runtime_error("raw topology requires valid single embedded GLB buffer");
+    for(size_t i=0;i<d->buffer_views_count;++i) if(d->buffer_views[i].has_meshopt_compression)
+        throw std::runtime_error("compressed geometry unsupported");
+    if(cgltf_load_buffers(&opt,d,path.c_str())!=cgltf_result_success || cgltf_validate(d)!=cgltf_result_success)
+        throw std::runtime_error("invalid embedded buffer");
+    std::vector<RawPrimitiveTopology> results;
+    size_t total=0, totalVertices=0;
+    for(size_t m=0;m<d->meshes_count;++m) for(size_t pi=0;pi<d->meshes[m].primitives_count;++pi) {
+        const auto& p=d->meshes[m].primitives[pi];
+        const cgltf_accessor* pos=nullptr;
+        if(p.type!=cgltf_primitive_type_triangles || p.has_draco_mesh_compression || p.extensions_count)
+            throw std::runtime_error("unsupported primitive topology");
+        for(size_t i=0;i<p.attributes_count;++i) if(p.attributes[i].type==cgltf_attribute_type_position) {
+            if(pos) throw std::runtime_error("duplicate POSITION");
+            pos=p.attributes[i].data;
+        }
+        if(!pos || pos->type!=cgltf_type_vec3 || pos->component_type!=cgltf_component_type_r_32f ||
+           pos->is_sparse || !pos->buffer_view || !pos->count || pos->count>6000000 ||
+           totalVertices>6000000-pos->count) throw std::runtime_error("unsupported POSITION payload");
+        totalVertices+=pos->count;
+        const auto* idx=p.indices; const size_t count=idx?idx->count:pos->count;
+        if(!count || count%3 || count>6000000 || total>6000000-count || (idx &&
+            (idx->type!=cgltf_type_scalar || idx->is_sparse || !idx->buffer_view ||
+             (idx->component_type!=cgltf_component_type_r_8u && idx->component_type!=cgltf_component_type_r_16u &&
+              idx->component_type!=cgltf_component_type_r_32u)))) throw std::runtime_error("invalid indexed triangle payload");
+        total+=count;
+        RawPrimitiveTopology report; report.mesh=m; report.primitive=pi; report.indexed=idx!=nullptr;
+        report.vertices=pos->count; report.triangles=count/3;
+        std::vector<std::array<float,3>> xyz(pos->count);
+        for(size_t i=0;i<pos->count;++i){
+            if(!cgltf_accessor_read_float(pos,i,xyz[i].data(),3)) throw std::runtime_error("unreadable POSITION");
+            for(float v:xyz[i]) if(!std::isfinite(v)||std::abs(v)>1e10f) throw std::runtime_error("invalid POSITION");
+        }
+        std::vector<uint32_t> v(count), parent(count), rootAtVertex(pos->count,UINT32_MAX);
+        std::vector<uint8_t> active(count,0), multiple(pos->count,0);
+        std::iota(parent.begin(),parent.end(),uint32_t(0));
+        auto root=[&](uint32_t a){while(parent[a]!=a){parent[a]=parent[parent[a]];a=parent[a];}return a;};
+        auto join=[&](uint32_t a,uint32_t b){a=root(a);b=root(b);if(a!=b)parent[a]=b;};
+        struct Edge{uint32_t lo,hi,degree;int balance;};
+        std::unordered_map<uint64_t,Edge> edges;edges.reserve(count);
+        for(uint32_t c=0;c<count;c+=3){
+            for(uint32_t j=0;j<3;++j){size_t k=idx?cgltf_accessor_read_index(idx,c+j):c+j;if(k>=pos->count)throw std::runtime_error("index out of range");v[c+j]=uint32_t(k);}
+            auto a=v[c],b=v[c+1],z=v[c+2];
+            const auto &A=xyz[a],&B=xyz[b],&Z=xyz[z];
+            double x=double(B[0])-A[0],y=double(B[1])-A[1],w=double(B[2])-A[2];
+            double u=double(Z[0])-A[0],q=double(Z[1])-A[1],t=double(Z[2])-A[2];
+            if(a==b||b==z||z==a||(y*t-w*q==0&&w*u-x*t==0&&x*q-y*u==0)){++report.degenerate;continue;}
+            for(uint32_t j=0;j<3;++j){
+                uint32_t i=c+j,k=c+(j+1)%3;active[i]=1;
+                bool forward=v[i]<v[k];uint32_t lo=forward?i:k,hi=forward?k:i;
+                uint64_t key=(uint64_t(v[lo])<<32)|v[hi];
+                auto [it,inserted]=edges.try_emplace(key,Edge{lo,hi,1,forward?1:-1});
+                if(!inserted){auto& e=it->second;join(e.lo,lo);join(e.hi,hi);++e.degree;e.balance+=forward?1:-1;}
+            }
+        }
+        for(const auto& [key,e]:edges){if(e.degree==1)++report.openEdges;else if(e.degree>2)++report.nonmanifoldEdges;else if(e.balance!=0)++report.inconsistentEdges;}
+        for(uint32_t c=0;c<count;++c)if(active[c]){
+            auto k=v[c],a=root(c);auto& old=rootAtVertex[k];
+            if(old==UINT32_MAX){old=a;++report.used;}else if(old!=a&&!multiple[k]){multiple[k]=1;++report.disconnectedFans;}
+        }
+        results.push_back(report);
+    }
+    if(results.empty())throw std::runtime_error("no triangle primitives");
+    return results;
+}
+
+FidelityProfile inspectFidelity(const std::string& path) {
+    cgltf_options opt{};
+    opt.file.read = readForParser;
+    opt.file.release = releaseForParser;
+    cgltf_data* d = nullptr;
+    if (cgltf_parse_file(&opt, path.c_str(), &d) != cgltf_result_success)
+        throw std::runtime_error("cannot parse " + path);
+    struct Guard { cgltf_data* d; ~Guard() { cgltf_free(d); } } guard{d};
+    // No external buffers or textures are opened for this inspection.
+    if (!d->asset.version || std::strcmp(d->asset.version,"2.0")!=0 ||
+        cgltf_validate(d) != cgltf_result_success)
+        throw std::runtime_error("invalid glTF " + path);
+    FidelityProfile f;
+    f.nodes = d->nodes_count; f.materials = d->materials_count;
+    f.textures = d->textures_count; f.animations = d->animations_count; f.skins = d->skins_count;
+    std::vector<const cgltf_node*> stack;
+    const cgltf_scene* scene = d->scene ? d->scene : (d->scenes_count ? &d->scenes[0] : nullptr);
+    if (scene) for (size_t i=0;i<scene->nodes_count;++i) stack.push_back(scene->nodes[i]);
+    else for (size_t i=0;i<d->nodes_count;++i) if (!d->nodes[i].parent) stack.push_back(&d->nodes[i]);
+    std::vector<uint8_t> seen(d->nodes_count,0);
+    bool nonTriangles=false, transforms=false, extraAttributes=false, external=false;
+    bool risky=hasRiskyJsonKeys(d->json,d->json_size);
+    const cgltf_primitive* isolated=nullptr;
+    while (!stack.empty()) {
+        const auto* n=stack.back(); stack.pop_back();
+        size_t id=size_t(n-d->nodes);
+        if (id>=seen.size() || seen[id]) throw std::runtime_error("invalid repeated scene node");
+        seen[id]=1; ++f.activeNodes;
+        transforms |= n->has_matrix || n->has_rotation || n->has_translation || n->has_scale;
+        risky |= n->has_mesh_gpu_instancing || n->extensions_count>0;
+        for (size_t i=0;i<n->children_count;++i) stack.push_back(n->children[i]);
+        if (!n->mesh) continue;
+        ++f.meshInstances;
+        for (size_t i=0;i<n->mesh->primitives_count;++i) {
+            const auto& p=n->mesh->primitives[i]; ++f.primitives;
+            isolated=&p;
+            risky |= p.extensions_count>0 || p.has_draco_mesh_compression || p.mappings_count>0;
+            f.morphTargets+=p.targets_count;
+            nonTriangles |= p.type!=cgltf_primitive_type_triangles;
+            for(size_t j=0;j<p.attributes_count;++j)
+                extraAttributes |= p.attributes[j].type!=cgltf_attribute_type_position;
+        }
+    }
+    for(size_t i=0;i<d->buffers_count;++i) external |= d->buffers[i].uri!=nullptr;
+    for(size_t i=0;i<d->images_count;++i) external |= d->images[i].uri!=nullptr;
+    auto require=[&](bool ok,const char* why){ if(!ok) f.reasons.emplace_back(why); };
+    require(f.nodes==1 && f.activeNodes==1 && f.meshInstances==1 && d->meshes_count==1 && d->scenes_count<=1,"scene_hierarchy_or_instances");
+    require(f.primitives==1 && !nonTriangles,"primitive_partition_or_nontriangles");
+    require(f.materials==0 && f.textures==0 && d->images_count==0,"authored_material_or_texture");
+    require(!f.animations && !f.skins && !f.morphTargets,"animation_skin_or_morph");
+    require(!transforms,"authored_node_transform");
+    require(!extraAttributes,"authored_vertex_attributes");
+    require(!risky && !d->extensions_used_count && !d->extensions_required_count && !d->variants_count,"extensions_or_variants");
+    require(!d->cameras_count && !d->lights_count,"camera_or_light");
+    require(!external && d->file_type==cgltf_file_type_glb,"external_or_non_glb");
+    // Validate only an isolated plain triangle payload. No disk/network
+    // external buffers are opened. Rich scenes were already routed away.
+    if(f.nodes==1 && f.activeNodes==1 && f.meshInstances==1 && f.primitives==1 &&
+        !risky && !nonTriangles && !external && d->file_type==cgltf_file_type_glb && isolated) {
+        if(d->buffers_count!=1 || !d->bin || d->buffers[0].size>d->bin_size ||
+           d->bin_size-d->buffers[0].size>3) throw std::runtime_error("missing or invalid embedded BIN");
+        const cgltf_accessor* pos=nullptr;
+        for(size_t i=0;i<isolated->attributes_count;++i) if(isolated->attributes[i].type==cgltf_attribute_type_position) {
+            if(pos) throw std::runtime_error("duplicate POSITION");
+            pos=isolated->attributes[i].data;
+        }
+        if(!pos || pos->type!=cgltf_type_vec3 || pos->component_type!=cgltf_component_type_r_32f ||
+            pos->is_sparse || !pos->buffer_view || !pos->count || pos->count>6000000)
+            throw std::runtime_error("unsupported POSITION payload");
+        const auto* idx=isolated->indices;
+        const size_t count=idx?idx->count:pos->count;
+        if(!count || count%3 || count>6000000 || (idx &&
+            (idx->type!=cgltf_type_scalar || idx->is_sparse || !idx->buffer_view ||
+             (idx->component_type!=cgltf_component_type_r_8u && idx->component_type!=cgltf_component_type_r_16u &&
+              idx->component_type!=cgltf_component_type_r_32u))))
+            throw std::runtime_error("invalid triangle payload");
+        f.triangles=count/3;
+        if(cgltf_load_buffers(&opt,d,path.c_str())!=cgltf_result_success || cgltf_validate(d)!=cgltf_result_success)
+            throw std::runtime_error("invalid embedded buffer");
+        for(size_t i=0;i<pos->count;++i) {
+            float xyz[3];
+            if(!cgltf_accessor_read_float(pos,i,xyz,3)) throw std::runtime_error("unreadable POSITION");
+            for(float v:xyz) if(!std::isfinite(v) || std::abs(v)>1e10f) throw std::runtime_error("invalid POSITION");
+        }
+        if(idx) for(size_t i=0;i<count;++i)
+            if(cgltf_accessor_read_index(idx,i)>=pos->count) throw std::runtime_error("index out of range");
+    }
+    return f;
+}
 
 std::vector<Model> loadGlbParts(const std::string& path, std::vector<std::string>* notes) {
     cgltf_options opt{};

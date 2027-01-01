@@ -22,7 +22,9 @@ struct RepairOptions {
     double minComponent = 0.004;   // drop solids below this share of the largest volume
     double soupComponent = 0.002;  // drop input components below this share of the total area first
     int fairIterations = 60;       // smoothing of newly created surface
+    bool sharpEdges = true;        // vertices go to the edges and corners of the input instead of next to them
     double polish = 0.0;           // 0..1 strength of the feature preserving denoise
+    double hardSurface = 0;        // above 0: planes and cylinders are found and the surface moves onto them by up to this fraction of the longest side (see shapes.hpp)
     bool verbose = true;
 };
 

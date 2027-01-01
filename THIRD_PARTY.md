@@ -14,6 +14,7 @@ Local change: in `xatlas.cpp` the number of worker threads is read from the macr
 Optional, not linked and not distributed:
 
 - `ffmpeg` is started as a separate program to write MP4 files if it is installed. Its own licence applies (LGPL or GPL depending on the build).
+- `tools/step2glb.py` uses Open CASCADE through `cadquery-ocp` (Apache-2.0), which the user installs. Open CASCADE itself is LGPL-2.1 with an exception. The script is a program of its own; the library and the command line tool neither contain nor need it.
 - The Python package needs NumPy (BSD-3-Clause) at run time.
 
-Not used in any form: nvdiffrast, nvdiffrec, cuBVH, diso, Hunyuan components, Gaussian splatting code under research licences, SMPL-type body models, GPL or LGPL code.
+Not used in any form: nvdiffrast, nvdiffrec, cuBVH, diso, Hunyuan components, Gaussian splatting code under research licences, SMPL-type body models, GPL or LGPL code inside the library or the command line tool.

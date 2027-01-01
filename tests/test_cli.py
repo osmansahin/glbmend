@@ -48,7 +48,7 @@ def png(path, size, pixel):
     Path(path).write_bytes(b"\x89PNG\r\n\x1a\n" + chunk(b"IHDR", struct.pack(">2I5B", size, size, 8, 6, 0, 0, 0)) + chunk(b"IDAT", zlib.compress(rows)) + chunk(b"IEND", b""))
 
 
-def read_png(path):
+def read_png(path, channels=3):
     d = Path(path).read_bytes()
     w, h, _, kind = struct.unpack(">2I2B", d[16:26])
     n, at, raw = {2: 3, 6: 4}[kind], 8, b""
@@ -63,7 +63,7 @@ def read_png(path):
             a, b, c = row[i - n] if i >= n else 0, last[i], last[i - n] if i >= n else 0
             p = a + b - c
             row[i] = (row[i] + (0, a, b, (a + b) // 2, a if abs(p - a) <= min(abs(p - b), abs(p - c)) else b if abs(p - b) <= abs(p - c) else c)[f]) & 255
-        out.append([tuple(row[x * n:x * n + 3]) for x in range(w)])
+        out.append([tuple(row[x * n:x * n + channels]) for x in range(w)])
         last = row
     return out
 
@@ -324,6 +324,226 @@ class Cli(unittest.TestCase):
             self.assertNotIn("not written", out)
             self.assertGreater((self.dir / (name + ".mp4")).stat().st_size, 500, name)
         self.assertEqual(sorted(p.name for p in self.dir.glob("*.mp4")), sorted(n + ".mp4" for n in names))
+
+
+def read_glb(path):
+    data = Path(path).read_bytes()
+    n = struct.unpack("<I", data[12:16])[0]
+    return json.loads(data[20:20 + n]), data[28 + n:]
+
+
+def write_glb(path, doc, blob):
+    js = json.dumps(doc).encode()
+    js += b" " * (-len(js) % 4)
+    Path(path).write_bytes(struct.pack("<5I", 0x46546C67, 2, 28 + len(js) + len(blob), len(js), 0x4E4F534A) + js + struct.pack("<2I", len(blob), 0x004E4942) + blob)
+
+
+def sheet(n, z, x0=0.0):
+    """A flat square of n * n * 2 triangles that faces +Z."""
+    v = [(x0 + x / n, y / n, z) for y in range(n + 1) for x in range(n + 1)]
+    f = []
+    for y in range(n):
+        for x in range(n):
+            a = y * (n + 1) + x
+            f += [(a, a + 1, a + n + 2), (a, a + n + 2, a + n + 1)]
+    return v, f
+
+
+class Parts(unittest.TestCase):
+    """Commands for files that are good already: parts, compare-geometry, fidelity and raw-topology."""
+    setUp, tearDown, run_tool = Cli.setUp, Cli.tearDown, Cli.run_tool
+
+    def assembly(self, path):
+        # One part of three pieces with the same material and a fourth with another, drawn twice, and an animation.
+        glb(path, [(*sheet(8, 0), 0), (*sheet(8, 0, 1.0), 0), (*sheet(8, 0, 2.0), 0), (*sheet(8, 0, 3.0), 1)], [(0.8, 0.1, 0.1), (0.1, 0.1, 0.8)])
+        doc, blob = read_glb(path)
+        times = struct.pack("<2f", 0, 1)
+        moves = struct.pack("<6f", 0, 0, 0, 0, 5, 0)
+        for data, kind, count, more in ((times, "SCALAR", 2, {"min": [0], "max": [1]}), (moves, "VEC3", 2, {})):
+            doc["bufferViews"].append({"buffer": 0, "byteOffset": len(blob), "byteLength": len(data)})
+            doc["accessors"].append({"bufferView": len(doc["bufferViews"]) - 1, "componentType": 5126, "count": count, "type": kind, **more})
+            blob += data
+        last = len(doc["accessors"])
+        doc["buffers"][0]["byteLength"] = len(blob)
+        doc["meshes"][0]["name"] = "Levha"
+        doc["nodes"] = [{"name": "Ürün \"A\"", "children": [1, 2], "extras": {"kod": 1.50}}, {"name": "Sol kapak", "mesh": 0}, {"name": "Sağ kapak", "mesh": 0, "translation": [0, 0, 2]}]
+        doc["animations"] = [{"name": "aç", "channels": [{"sampler": 0, "target": {"node": 1, "path": "translation"}}], "samplers": [{"input": last - 2, "output": last - 1}]}]
+        write_glb(path, doc, blob)
+
+    def test_parts_joins_and_keeps_names_and_animation(self):
+        self.assembly(self.dir / "a.glb")
+        code, out = self.run_tool("parts", "a.glb", "b.glb", "--report", "r.json")
+        self.assertEqual(code, 0, out)
+        report = json.loads((self.dir / "r.json").read_text("utf-8"))
+        self.assertEqual(report["draw_calls"], [8, 4])
+        self.assertEqual([p["name"] for p in report["parts"]], ["Sağ kapak", "Sol kapak"])
+        self.assertEqual(report["triangles"][0], 2 * 4 * 128)
+        self.assertLess(report["triangles"][1], 1024 / 4)  # flat; the border between the two colours stays as it is
+        self.assertLess(report["deviation_percent"], 0.01)
+        was, old = read_glb(self.dir / "a.glb")
+        doc, blob = read_glb(self.dir / "b.glb")
+        self.assertEqual(doc["nodes"], was["nodes"])
+        self.assertEqual(doc["animations"][0]["name"], "aç")
+        sampler = doc["animations"][0]["samplers"][0]
+        for key, size in (("input", 8), ("output", 24)):
+            def data(d, b):
+                v = d["bufferViews"][d["accessors"][d["animations"][0]["samplers"][0][key]]["bufferView"]]
+                return b[v["byteOffset"]:v["byteOffset"] + v["byteLength"]]
+            self.assertEqual(data(doc, blob), data(was, old))
+            self.assertEqual(len(data(doc, blob)), size)
+        self.assertEqual(len(doc["accessors"]), 2 * 2 + 2)  # nothing unused is left
+        self.assertEqual(doc["buffers"][0]["byteLength"], len(blob))
+        code, out = self.run_tool("compare-geometry", "a.glb", "b.glb", "--max-percent", 0.01)
+        self.assertEqual(code, 0, out)
+
+    def test_parts_without_simplification_keeps_every_triangle(self):
+        self.assembly(self.dir / "a.glb")
+        code, out = self.run_tool("parts", "a.glb", "b.glb", "--max-error", 0)
+        self.assertEqual(code, 0, out)
+        doc, _ = read_glb(self.dir / "b.glb")
+        self.assertEqual(sum(doc["accessors"][p["indices"]]["count"] for p in doc["meshes"][0]["primitives"]), 4 * 128 * 3)
+
+    def test_parts_looks(self):
+        self.assembly(self.dir / "a.glb")
+        code, out = self.run_tool("parts", "a.glb", "b.glb", "--look", "*=rubber", "--look", "S*kapak=paint,#ff0000", "--look", "Vida*=steel")
+        self.assertEqual(code, 0, out)
+        self.assertIn("no part is called Vida*", out)
+        doc, _ = read_glb(self.dir / "b.glb")
+        self.assertEqual([m["name"] for m in doc["materials"]], ["paint"])
+        pbr = doc["materials"][0]["pbrMetallicRoughness"]
+        self.assertEqual(pbr["baseColorFactor"], [1, 0, 0, 1])
+        self.assertEqual(pbr["metallicFactor"], 0)
+        for look, text in (("Levha", "part=material"), ("Levha=gold-plate", "known are"), ("Levha=paint,red", "#e5501e")):
+            code, out = self.run_tool("parts", "a.glb", "c.glb", "--look", look)
+            self.assertEqual(code, 1, out)
+            self.assertIn(text, out)
+            self.assertFalse((self.dir / "c.glb").exists())
+
+    def test_parts_hidden_from_outside(self):
+        glb(self.dir / "a.glb", [(*sphere(), None)])
+        doc, blob = read_glb(self.dir / "a.glb")
+        doc["nodes"] = [{"name": "case", "mesh": 0}, {"name": "core", "mesh": 0, "scale": [0.5, 0.5, 0.5]}, {"name": "knob", "mesh": 0, "scale": [0.2, 0.2, 0.2], "translation": [0, 0.5, 0]}]
+        doc["scenes"][0]["nodes"] = [0, 1, 2]
+        write_glb(self.dir / "a.glb", doc, blob)
+        code, out = self.run_tool("parts", "a.glb", "b.glb", "--drop-hidden")
+        self.assertEqual(code, 0, out)
+        self.assertIn("not visible from outside: core", out)
+        doc, _ = read_glb(self.dir / "b.glb")
+        self.assertEqual([("mesh" in n) for n in doc["nodes"]], [True, False, True])
+        code, out = self.run_tool("parts", "a.glb", "b.glb")
+        self.assertNotIn("not visible", out)
+
+    def test_parts_refuses_what_it_cannot_read(self):
+        glb(self.dir / "a.glb", [(*sphere(), None)])
+        raw = (self.dir / "a.glb").read_bytes()
+        doc, blob = read_glb(self.dir / "a.glb")
+        def changed(edit):
+            d = json.loads(json.dumps(doc))
+            edit(d)
+            return lambda p: write_glb(p, d, blob)
+        cases = {
+            "short": lambda p: p.write_bytes(raw[:len(raw) // 2]), "empty": lambda p: p.write_bytes(b""), "text": lambda p: p.write_bytes(b"solid part" * 9),
+            "json": lambda p: p.write_bytes(raw[:60] + b"}" + raw[61:]),
+            "index": changed(lambda d: d["accessors"][0].update(count=3)), "range": changed(lambda d: d["accessors"][0].update(count=10 ** 9)),
+            "view": changed(lambda d: d["accessors"][0].update(bufferView=77)), "mesh": changed(lambda d: d["nodes"][0].update(mesh=5)),
+            "loop": changed(lambda d: d["nodes"][0].update(children=[0])), "outside": changed(lambda d: d["buffers"][0].update(uri="x.bin")),
+            "packed": changed(lambda d: d.update(extensionsUsed=["KHR_draco_mesh_compression"])), "nothing": changed(lambda d: d["nodes"][0].pop("mesh")),
+        }
+        for name, make in cases.items():
+            make(self.dir / (name + ".glb"))
+            code, out = self.run_tool("parts", name + ".glb", "o.glb")
+            self.assertEqual(code, 1, (name, out))
+            self.assertIn("error", out)
+            self.assertFalse((self.dir / "o.glb").exists(), name)
+        code, out = self.run_tool("parts", "a.glb", "a.glb")
+        self.assertIn("also an input", out)
+
+    def test_cutout(self):
+        # A ring with a shadow on a background that gets darker downwards, then a busy background.
+        def ring(x, y):
+            d = math.hypot(x - 100, y - 90)
+            if 30 < d < 60:
+                return (190, 60, 40, 255)
+            light = (240 - 0.2 * y) * (1 - 0.35 * math.exp(-((x - 100) / 50) ** 2 - ((y - 155) / 14) ** 2))
+            return (int(light),) * 3 + (255,)
+        png(self.dir / "photo.png", 200, ring)
+        code, out = self.run_tool("cutout", "photo.png", "cut.png", "--strict")
+        self.assertEqual(code, 0, out)
+        self.assertIn("1 openings", out)
+        alpha = [[p[3] for p in row] for row in read_png(self.dir / "cut.png", 4)]
+        want = [[255 if 30 < math.hypot(x - 100, y - 90) < 60 else 0 for x in range(200)] for y in range(200)]
+        wrong = sum((a > 127) != (b > 127) for r, s in zip(alpha, want) for a, b in zip(r, s))
+        self.assertLess(wrong, 300)  # of 40,000; the outlines are 565 pixels long
+        code, out = self.run_tool("cutout", "photo.png", "full.png", "--no-holes")
+        self.assertGreater(read_png(self.dir / "full.png", 4)[90][100][3], 200)
+        png(self.dir / "busy.png", 200, lambda x, y: ((x * 37 + y * 91) % 256, (x * 13 + y * 7) % 256, (x * y) % 256, 255))
+        for name, text in (("busy.png", "not plain"), ("cut.png", "has a mask")):
+            code, out = self.run_tool("cutout", name, "o.png")
+            self.assertEqual(code, 1, out)
+            self.assertIn(text, out)
+            self.assertFalse((self.dir / "o.png").exists())
+        png(self.dir / "blank.png", 200, lambda x, y: (240, 240, 240, 255))
+        self.assertIn("nothing stands out", self.run_tool("cutout", "blank.png", "o.png")[1])
+
+    def test_hard_surface(self):
+        glb(self.dir / "ball.glb", [(*sphere(), None)])
+        code, out = self.run_tool("repair", "ball.glb", "round.glb", "--res", "96", "--hard-surface", "0.6")
+        self.assertEqual(code, 0, out)
+        self.assertRegex(out, r"0 planes, 0 cylinders, 0 cones and 1 balls")
+        for wrong in (("--hard-surface", "20"), ("--hard-edges", "200")):
+            code, out = self.run_tool("repair", "ball.glb", "x.glb", "--res", "96", *wrong)
+            self.assertEqual(code, 1, out)
+            self.assertFalse((self.dir / "x.glb").exists())
+
+    def test_compare_geometry_sees_a_tiny_loss(self):
+        v, f = sphere()
+        top = max(range(len(v)), key=lambda i: v[i][1])
+        v2 = list(v)
+        v2[top] = (v[top][0], v[top][1] + 0.05, v[top][2])
+        glb(self.dir / "a.glb", [(v2, f, None)])
+        glb(self.dir / "b.glb", [(v, f, None)])
+        for args, want in ((["a.glb", "a.glb", "--max-percent", 0.0001, "--preserve-components"], 0), (["a.glb", "b.glb", "--max-percent", 1], 3), (["b.glb", "a.glb", "--max-percent", 1], 3), (["a.glb", "b.glb"], 1)):
+            code, out = self.run_tool("compare-geometry", *args)
+            self.assertEqual(code, want, out)
+        code, out = self.run_tool("compare-geometry", "a.glb", "b.glb", "--max-percent", 1)
+        row = json.loads(next(x[9:] for x in out.splitlines() if x.startswith("GEOMETRY ")))
+        self.assertGreater(row["source_to_candidate_max"], 0.04)
+
+    def test_fidelity_names_what_would_be_lost(self):
+        glb(self.dir / "plain.glb", [(*sphere(), None)])
+        doc, blob = read_glb(self.dir / "plain.glb")
+        def case(name, edit):
+            d = json.loads(json.dumps(doc))
+            edit(d)
+            write_glb(self.dir / (name + ".glb"), d, blob)
+            code, out = self.run_tool("fidelity", name + ".glb")
+            rows = [json.loads(x[9:]) for x in out.splitlines() if x.startswith("FIDELITY ")]
+            return code, rows[0] if rows else None
+        self.assertEqual(case("same", lambda d: None)[0], 0)
+        for name, edit, reason in (("two", lambda d: (d["nodes"].append({"mesh": 0}), d["scenes"][0]["nodes"].append(1)), "scene_hierarchy_or_instances"), ("moved", lambda d: d["nodes"][0].update(translation=[1, 0, 0]), "authored_node_transform"),
+                                   ("painted", lambda d: (d.update(materials=[{}]), d["meshes"][0]["primitives"][0].update(material=0)), "authored_material_or_texture")):
+            code, row = case(name, edit)
+            self.assertEqual(code, 3, name)
+            self.assertIn(reason, row["reasons"])
+        for name, edit in (("version", lambda d: d["asset"].pop("version")), ("size", lambda d: d["buffers"][0].update(byteLength=10 ** 7)), ("partial", lambda d: d["accessors"][1].update(count=2))):
+            self.assertEqual(case(name, edit)[0], 1, name)
+        for command in ("repair", "color", "finish"):
+            extra = [] if command == "repair" else ["--ref", "ref.png,270"]
+            code, out = self.run_tool(command, "two.glb", os.path.join("never", "o.glb"), "--fidelity-guard", *extra)
+            self.assertEqual(code, 3, out)
+            self.assertFalse((self.dir / "never").exists())
+
+    def test_raw_topology(self):
+        p = [(0, 0, 0), (1, 0, 0), (0, 1, 0), (0, 0, 1), (-1, 0, 0), (0, -1, 0), (0, 0, -1)]
+        for name, v, f, want in (("single", p, [(0, 1, 2)], (3, 0, 0, 0, 0)), ("same winding", p, [(0, 1, 2), (0, 1, 3)], (4, 0, 1, 0, 0)), ("pinch", p, [(0, 1, 2), (0, 4, 5)], (6, 0, 0, 1, 0)), ("three at an edge", p, [(0, 1, 2), (1, 0, 3), (0, 1, 6)], (6, 1, 0, 0, 0)),
+                                 ("no area", p, [(0, 0, 2), (0, 1, 4), (0, 1, 2)], (3, 0, 0, 0, 2)), ("closed", p, [(0, 2, 1), (0, 1, 3), (0, 3, 2), (1, 2, 3)], (0, 0, 0, 0, 0)), ("seam", p + [(0, 0, 0)], [(0, 1, 2), (7, 4, 5)], (6, 0, 0, 0, 0))):
+            glb(self.dir / "t.glb", [(v, f, None)])
+            code, out = self.run_tool("raw-topology", "t.glb")
+            self.assertEqual(code, 0, out)
+            row = json.loads(out.splitlines()[0])["primitives"][0]
+            self.assertEqual(tuple(row[k] for k in ("open_edges", "nonmanifold_edges", "inconsistent_edges", "disconnected_fans", "degenerate")), want, name)
+        glb(self.dir / "t.glb", [(p, [(0, 1, 99)], None)])
+        self.assertEqual(self.run_tool("raw-topology", "t.glb")[0], 1)
 
 
 def run_part():

@@ -19,6 +19,7 @@ struct BakeOptions {
     float roughness = 0.85f, metallic = 0.f;
     std::vector<SurfaceMaterial> materials;
     bool occlusion = true;  // store ambient occlusion in the red channel of the ORM texture
+    double hardEdges = 0;   // above 0: shading breaks where triangles meet at more than this angle in degrees
     bool verbose = true;
 };
 

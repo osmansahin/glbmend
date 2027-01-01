@@ -17,6 +17,25 @@ struct Material {
     bool doubleSided = false;
 };
 
+// Conservative metadata-only routing guard for the legacy destructive single-mesh path.
+// Eligibility is not a geometry, historical accuracy or artistic quality certificate.
+struct FidelityProfile {
+    size_t nodes = 0, activeNodes = 0, meshInstances = 0, primitives = 0,
+           materials = 0, textures = 0, animations = 0, skins = 0, morphTargets = 0, triangles = 0;
+    std::vector<std::string> reasons;
+    bool eligible() const { return reasons.empty(); }
+};
+FidelityProfile inspectFidelity(const std::string& path);
+// Raw accessor topology per primitive. Intentionally no position welding, material merging,
+// node-instance transforms, or geometry repair. Attribute seams remain separate.
+struct RawPrimitiveTopology {
+    size_t mesh=0, primitive=0, vertices=0, used=0, triangles=0, degenerate=0,
+           openEdges=0, nonmanifoldEdges=0, inconsistentEdges=0, disconnectedFans=0;
+    bool indexed=false;
+};
+std::vector<RawPrimitiveTopology> inspectRawTopology(const std::string& path);
+
+
 struct Model {
     Mesh mesh;
     Material material;
